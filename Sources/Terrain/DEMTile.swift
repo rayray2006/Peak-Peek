@@ -177,13 +177,30 @@ struct DEMTile {
         var y = yllcorner; header.append(Data(bytes: &y, count: 8))
         var cs = cellsize; header.append(Data(bytes: &cs, count: 8))
         var nd = nodata; header.append(Data(bytes: &nd, count: 4))
-        FileManager.default.createFile(atPath: path, contents: nil)
-        let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
-        defer { try? handle.close() }
-        try handle.write(contentsOf: header)
-        try elevations.withUnsafeBytes { raw in
-            try handle.write(contentsOf: Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: raw.baseAddress!),
-                                              count: raw.count, deallocator: .none))
+        // Streamed to a temp file, then renamed over `path` (atomic on one
+        // volume): a kill or full disk mid-save leaves the previous file or
+        // nothing, never a torn one.
+        let tmp = path + ".tmp"
+        guard FileManager.default.createFile(atPath: tmp, contents: nil) else {
+            throw DEMError.parse("cannot create \(tmp)")
+        }
+        do {
+            let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: tmp))
+            defer { try? handle.close() }
+            try handle.write(contentsOf: header)
+            try elevations.withUnsafeBytes { raw in
+                try handle.write(contentsOf: Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: raw.baseAddress!),
+                                                  count: raw.count, deallocator: .none))
+            }
+            try handle.synchronize()
+        } catch {
+            try? FileManager.default.removeItem(atPath: tmp)
+            throw error
+        }
+        guard rename(tmp, path) == 0 else {
+            let err = errno
+            try? FileManager.default.removeItem(atPath: tmp)
+            throw DEMError.parse("rename failed: errno \(err)")
         }
     }
 

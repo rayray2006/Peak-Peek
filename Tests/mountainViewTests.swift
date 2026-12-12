@@ -1597,3 +1597,125 @@ final class CopernicusDEMTests: XCTestCase {
         XCTAssertEqual(post(hgt!, 3600, 3600), 40)
     }
 }
+
+/// Damaged degree tiles must never be served as terrain. A truncated cached
+/// `.hgt.gz` used to stitch as a silent void — smeared by the row fill into
+/// smooth one-axis bands — and was then snapshotted as a COMPLETE region and
+/// re-served on every launch until a reinstall (user report, Dec 2026).
+final class DEMTileIntegrityTests: XCTestCase {
+    /// A well-formed gzipped 3601² tile (gentle ramp), built without the
+    /// slow byte-wise CRC — `gunzip` doesn't check it.
+    private static let intactGZ: Data = {
+        var raw = Data(count: DEMFetcher.tileRawBytes)
+        raw.withUnsafeMutableBytes { buf in
+            let s = buf.bindMemory(to: Int16.self)
+            for i in 0..<s.count { s[i] = Int16(bigEndian: Int16(i / DEMFetcher.tilePosts)) }
+        }
+        var dst = [UInt8](repeating: 0, count: raw.count + 4096)
+        let written = raw.withUnsafeBytes { src in
+            compression_encode_buffer(&dst, dst.count, src.bindMemory(to: UInt8.self).baseAddress!,
+                                      raw.count, nil, COMPRESSION_ZLIB)
+        }
+        var out = Data([0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 3])
+        out.append(contentsOf: dst[0..<written])
+        var crc: UInt32 = 0
+        var isize = UInt32(raw.count).littleEndian
+        withUnsafeBytes(of: &crc) { out.append(contentsOf: $0) }
+        withUnsafeBytes(of: &isize) { out.append(contentsOf: $0) }
+        return out
+    }()
+
+    func testIntactTilePasses() {
+        XCTAssertTrue(DEMFetcher.isIntactTileGZ(Self.intactGZ))
+        let raw = DEMFetcher.decodedTile(tLat: -91, tLon: 1001, gz: Self.intactGZ)
+        XCTAssertEqual(raw?.count, DEMFetcher.tileRawBytes)
+    }
+
+    func testTruncatedTileRejected() {
+        // The repro: a cached tile cut to 60% (interrupted write / full disk).
+        let cut = Self.intactGZ.prefix(Self.intactGZ.count * 6 / 10)
+        XCTAssertFalse(DEMFetcher.isIntactTileGZ(Data(cut)))
+        XCTAssertNil(DEMFetcher.decodedTile(tLat: -91, tLon: 1002, gz: Data(cut)))
+    }
+
+    func testTrailerIntactButBodyShortStillRejected() {
+        // Defeats the cheap trailer check on purpose: the full decode must
+        // still refuse a short grid rather than stitch it.
+        var forged = Self.intactGZ.prefix(Self.intactGZ.count / 2)
+        forged.append(Self.intactGZ.suffix(8))
+        XCTAssertTrue(DEMFetcher.isIntactTileGZ(Data(forged)))
+        XCTAssertNil(DEMFetcher.decodedTile(tLat: -91, tLon: 1003, gz: Data(forged)))
+    }
+
+    func testGarbageAndEmptyRejected() {
+        XCTAssertFalse(DEMFetcher.isIntactTileGZ(Data()))
+        XCTAssertFalse(DEMFetcher.isIntactTileGZ(Data(repeating: 0, count: 64)))
+        // Raw (un-gzipped) hgt bytes, e.g. a transparently-decoded response.
+        XCTAssertFalse(DEMFetcher.isIntactTileGZ(Data(count: 4096)))
+    }
+}
+
+final class DEMSnapshotCommitTests: XCTestCase {
+    private var dir: URL!
+
+    override func setUpWithError() throws {
+        dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("snapshot-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    private func tile(_ v: Float, n: Int = 8) -> DEMTile {
+        DEMTile(ncols: n, nrows: n, xllcorner: -122, yllcorner: 46, cellsize: 1.0 / 3600,
+                nodata: -9999, elevations: [Float](repeating: v, count: n * n), maxElevation: v)
+    }
+
+    func testCommittedRoundTrip() {
+        DEMFetcher.writeLastRegion(near: tile(100), far: tile(200, n: 4), in: dir)
+        let saved = DEMFetcher.readLastRegion(in: dir)
+        XCTAssertEqual(saved?.near.elevations.first, 100)
+        XCTAssertEqual(saved?.far?.ncols, 4)
+        XCTAssertEqual(saved?.far?.elevations.first, 200)
+        let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        XCTAssertFalse(leftovers.contains { $0.hasSuffix(".tmp") })
+    }
+
+    func testUncommittedSnapshotIgnored() throws {
+        // A save interrupted after the near tier, or any pre-v2 snapshot
+        // (which may hold a silently voided tile): both lack the marker.
+        DEMFetcher.writeLastRegion(near: tile(100), far: tile(200), in: dir)
+        try FileManager.default.removeItem(
+            at: dir.appendingPathComponent(DEMFetcher.snapshotCommitMarkerName))
+        XCTAssertNil(DEMFetcher.readLastRegion(in: dir))
+    }
+
+    func testLegacyMarkerAloneIsNotACommit() throws {
+        try tile(100).saveBinary(to: dir.appendingPathComponent("near.dembin").path)
+        try Data().write(to: dir.appendingPathComponent("sources-copernicus"))
+        XCTAssertNil(DEMFetcher.readLastRegion(in: dir))
+        // The next save clears the legacy marker and commits properly.
+        DEMFetcher.writeLastRegion(near: tile(5), far: nil, in: dir)
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: dir.appendingPathComponent("sources-copernicus").path))
+        XCTAssertEqual(DEMFetcher.readLastRegion(in: dir)?.near.elevations.first, 5)
+    }
+
+    func testFarTierDroppedWhenSavedWithout() {
+        DEMFetcher.writeLastRegion(near: tile(1), far: tile(2), in: dir)
+        DEMFetcher.writeLastRegion(near: tile(3), far: nil, in: dir)
+        let saved = DEMFetcher.readLastRegion(in: dir)
+        XCTAssertEqual(saved?.near.elevations.first, 3)
+        XCTAssertNil(saved?.far)
+    }
+
+    func testTruncatedCommittedFileRejected() throws {
+        DEMFetcher.writeLastRegion(near: tile(100), far: nil, in: dir)
+        let near = dir.appendingPathComponent("near.dembin")
+        let d = try Data(contentsOf: near)
+        try d.prefix(d.count - 7).write(to: near)
+        XCTAssertNil(DEMFetcher.readLastRegion(in: dir))
+    }
+}

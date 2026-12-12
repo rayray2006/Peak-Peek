@@ -20,6 +20,11 @@ enum DEMFetcher {
     enum FetchError: Error { case empty }
 
     private static let samplesPerDegree = 3600           // SRTM1: 3601 posts, 3600 cells
+    /// Posts per side of a degree tile, and the exact gunzipped byte count of
+    /// one (big-endian Int16). Every skadi tile and every Copernicus
+    /// conversion is exactly this; anything else is a damaged file.
+    static let tilePosts = samplesPerDegree + 1
+    static let tileRawBytes = tilePosts * tilePosts * 2
     private static let arcsec = 1.0 / 3600.0
     private static let voidSentinel: Float = -9999
 
@@ -97,22 +102,45 @@ enum DEMFetcher {
     private static let snapshotQueue = DispatchQueue(
         label: "com.peakpeek.demsnapshot", qos: .utility)
 
-    /// Marker written alongside the snapshot since the Copernicus supplement
-    /// shipped. A HIGH-LATITUDE snapshot without it was stitched from the
-    /// coarse pre-supplement skadi tiles and is ignored once (the normal
-    /// fetch that follows rebuilds it from Copernicus and stamps the marker).
-    private static var snapshotSourcesMarker: URL {
-        lastRegionDir.appendingPathComponent("sources-copernicus")
+    /// Commit marker for the snapshot: written only AFTER both tiers land, and
+    /// removed BEFORE either is overwritten, so a launch never pairs a new near
+    /// tier with a stale far one (or reads a half-written pair). Its name is
+    /// also the snapshot's format generation. v2 retired every earlier
+    /// snapshot once: before tile validation shipped, a truncated cached tile
+    /// stitched as a silent void (smeared by the row fill into smooth
+    /// one-axis bands — the "terrain went flat" report) and was saved here as
+    /// a COMPLETE region, re-served on every launch until a reinstall. v2 also
+    /// implies the Copernicus supplement (which shipped long before it), so
+    /// the older `sources-copernicus` high-latitude marker is superseded.
+    static let snapshotCommitMarkerName = "complete-v2"
+    private static var snapshotCommitMarker: URL {
+        lastRegionDir.appendingPathComponent(snapshotCommitMarkerName)
     }
+    private static let legacySnapshotMarkerNames = ["sources-copernicus"]
 
     static func saveLastRegion(near: DEMTile, far: DEMTile?) {
-        let nearPath = lastRegionDir.appendingPathComponent("near.dembin").path
-        let farPath = lastRegionDir.appendingPathComponent("far.dembin").path
         snapshotQueue.asyncAfter(deadline: .now() + 4) {
-            try? near.saveBinary(to: nearPath)
-            if let far { try? far.saveBinary(to: farPath) }
-            else { try? FileManager.default.removeItem(atPath: farPath) }
-            try? Data().write(to: snapshotSourcesMarker)
+            writeLastRegion(near: near, far: far, in: lastRegionDir)
+        }
+    }
+
+    /// The synchronous body of `saveLastRegion`, parameterized on the
+    /// directory so tests can exercise the commit protocol.
+    static func writeLastRegion(near: DEMTile, far: DEMTile?, in dir: URL) {
+        let fm = FileManager.default
+        let marker = dir.appendingPathComponent(snapshotCommitMarkerName)
+        let farPath = dir.appendingPathComponent("far.dembin").path
+        try? fm.removeItem(at: marker)                // uncommit first
+        for name in legacySnapshotMarkerNames {
+            try? fm.removeItem(at: dir.appendingPathComponent(name))
+        }
+        do {
+            try near.saveBinary(to: dir.appendingPathComponent("near.dembin").path)
+            if let far { try far.saveBinary(to: farPath) }
+            else if fm.fileExists(atPath: farPath) { try fm.removeItem(atPath: farPath) }
+            try Data().write(to: marker, options: .atomic)   // commit
+        } catch {
+            NSLog("DEM snapshot save failed (%@) — next launch refetches", "\(error)")
         }
     }
 
@@ -124,18 +152,32 @@ enum DEMFetcher {
     /// it. No-op for clean tiles — which is every tile saved after the filters
     /// shipped.
     static func loadLastRegion() -> (near: DEMTile, far: DEMTile?)? {
-        let nearPath = lastRegionDir.appendingPathComponent("near.dembin").path
-        guard let near = try? DEMTile.loadCached(binPath: nearPath) else { return nil }
-        // A high-latitude snapshot from before the Copernicus supplement is
-        // built from ~250 m terrain — skip it so launch takes the fetch path.
-        let north = near.yllcorner + Double(near.nrows) * near.cellsize
-        if north >= 60 || near.yllcorner <= -56,
-           !FileManager.default.fileExists(atPath: snapshotSourcesMarker.path) {
-            NSLog("DEM snapshot predates Copernicus supplement at high latitude — refetching")
+        guard let saved = readLastRegion(in: lastRegionDir) else { return nil }
+        return (sanitized(saved.near), saved.far.map(sanitized))
+    }
+
+    /// Reads a committed snapshot pair from `dir`, or nil: nothing saved, an
+    /// uncommitted/interrupted save, or a pre-v2 snapshot (see
+    /// `snapshotCommitMarkerName`) — all of which take the fetch path.
+    static func readLastRegion(in dir: URL) -> (near: DEMTile, far: DEMTile?)? {
+        let nearPath = dir.appendingPathComponent("near.dembin").path
+        guard FileManager.default.fileExists(atPath: nearPath) else { return nil }
+        guard FileManager.default.fileExists(
+            atPath: dir.appendingPathComponent(snapshotCommitMarkerName).path) else {
+            NSLog("DEM snapshot not committed (interrupted save or pre-v2) — refetching")
             return nil
         }
-        let far = try? DEMTile.loadCached(binPath: lastRegionDir.appendingPathComponent("far.dembin").path)
-        return (sanitized(near), far.map(sanitized))
+        guard let near = try? DEMTile.loadCached(binPath: nearPath) else { return nil }
+        let farPath = dir.appendingPathComponent("far.dembin").path
+        let far: DEMTile?
+        if FileManager.default.fileExists(atPath: farPath) {
+            // Committed but unreadable: don't silently drop the far tier.
+            guard let f = try? DEMTile.loadCached(binPath: farPath) else { return nil }
+            far = f
+        } else {
+            far = nil
+        }
+        return (near, far)
     }
 
     /// `sanitize` applied to an already-stitched tile (the last-region fast path).
@@ -311,12 +353,17 @@ enum DEMFetcher {
         guard !gzData.isEmpty || !preDecoded.isEmpty else { throw FetchError.empty }
 
         var elevations = [Float](repeating: voidSentinel, count: ncols * nrows)
+        // Tiles that HAD bytes but didn't decode (damaged on disk in a way the
+        // trailer check can't see). Written by index from the concurrent
+        // stitch — disjoint slots, no race.
+        var undecodable = [Bool](repeating: false, count: needed.count)
         // Decode + copy the tiles CONCURRENTLY — with downloads usually disk-cache
         // hits, this is the long pole of a load, and each tile's work is
         // independent. Tiles write disjoint output cells except SRTM's shared edge
         // posts, where any two writers store the IDENTICAL value (degree tiles
         // duplicate their boundary posts) and aligned 4-byte stores can't tear —
         // so the overlap is benign.
+        undecodable.withUnsafeMutableBufferPointer { badTile in
         elevations.withUnsafeMutableBufferPointer { out in
             DispatchQueue.concurrentPerform(iterations: needed.count) { i in
                 let t = needed[i]
@@ -325,9 +372,14 @@ enum DEMFetcher {
                 defer { onTileStitched?() }
                 let key = "\(t.tLat),\(t.tLon)"
                 guard let raw = preDecoded[key]
-                    ?? decodedTile(tLat: t.tLat, tLon: t.tLon, gz: gzData[key]) else { return }
-                let n = Int((Double(raw.count / 2)).squareRoot().rounded())
-                guard n > 1, raw.count == n * n * 2 else { return }
+                    ?? decodedTile(tLat: t.tLat, tLon: t.tLon, gz: gzData[key]) else {
+                    // Bytes present but undecodable: NOT ocean. Must count as a
+                    // failure, or the void stitches as smooth fill and gets
+                    // memory-cached and snapshotted as a complete region.
+                    if gzData[key] != nil { badTile[i] = true }
+                    return
+                }
+                let n = tilePosts       // decodedTile guarantees exactly this size
 
                 // A tile's south-edge row and east-edge col duplicate the
                 // neighbouring tile's posts. For skadi tiles the duplicates
@@ -379,6 +431,15 @@ enum DEMFetcher {
                 }
             }
         }
+        }
+
+        // Purge undecodable tiles from disk so the next attempt redownloads
+        // them, and keep this load out of every cache.
+        var decodeFailures = 0
+        for (i, bad) in undecodable.enumerated() where bad {
+            decodeFailures += 1
+            purgeCorruptTile(tLat: needed[i].tLat, tLon: needed[i].tLon)
+        }
 
         let healed = sanitize(&elevations, ncols: ncols, nrows: nrows,
                               cellMeters: arcsec * 111_320.0 * Double(stride))
@@ -393,7 +454,31 @@ enum DEMFetcher {
             yllcorner: (Double(rowN) - (Double(nrows) - 0.5) * Double(stride)) * arcsec,
             cellsize: arcsec * Double(stride), nodata: voidSentinel,
             elevations: elevations, maxElevation: maxElev)
-        return (tile, loads.failures == 0)
+        return (tile, loads.failures == 0 && decodeFailures == 0)
+    }
+
+    /// Delete a damaged tile from the runtime cache and the offline-region
+    /// store, so it's refetched instead of being re-read forever.
+    private static func purgeCorruptTile(tLat: Int, tLon: Int) {
+        let name = tileName(tLat: tLat, tLon: tLon).name
+        NSLog("DEM tile %@ failed to decode — purged from disk; will refetch", name)
+        decodedCache.removeObject(forKey: "\(tLat),\(tLon)" as NSString)
+        try? FileManager.default.removeItem(at: hgtCacheDir.appendingPathComponent("\(name).hgt.gz"))
+        try? FileManager.default.removeItem(at: regionStoreDir.appendingPathComponent("\(name).hgt.gz"))
+    }
+
+    /// Cheap integrity check for a gzipped degree tile, without inflating it:
+    /// gzip magic + deflate method, and the trailer's ISIZE equal to a full
+    /// 3601² Int16 grid. A truncated file (interrupted write, full disk, cut-off
+    /// download) ends mid-stream, so its last 4 bytes are deflate data, not
+    /// the size — it fails this with ~2⁻³² odds of a false pass, and the full
+    /// decode check in `decodedTile` backstops even that.
+    static func isIntactTileGZ(_ d: Data) -> Bool {
+        guard d.count > 18 else { return false }
+        let b = d.startIndex
+        guard d[b] == 0x1F, d[b + 1] == 0x8B, d[b + 2] == 8 else { return false }
+        let isize = d.suffix(4).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }.littleEndian
+        return Int(isize) == tileRawBytes
     }
 
     /// Gunzipped degree tiles (~26 MB each decoded), shared between the near/far
@@ -407,10 +492,12 @@ enum DEMFetcher {
         return cache
     }()
 
-    private static func decodedTile(tLat: Int, tLon: Int, gz: Data?) -> Data? {
+    /// The decoded tile, guaranteed to be exactly `tileRawBytes` — else nil.
+    static func decodedTile(tLat: Int, tLon: Int, gz: Data?) -> Data? {
         let key = "\(tLat),\(tLon)" as NSString
         if let hit = decodedCache.object(forKey: key) { return hit as Data }
-        guard let gz, let raw = gunzip(gz) else { return nil }
+        guard let gz, isIntactTileGZ(gz), let raw = gunzip(gz),
+              raw.count == tileRawBytes else { return nil }
         decodedCache.setObject(raw as NSData, forKey: key, cost: raw.count)
         return raw
     }
@@ -634,9 +721,11 @@ enum DEMFetcher {
                 var lastReported = 0.0
             }
             let box = Box()
-            let task = tileSession.dataTask(with: req) { data, resp, _ in
+            let task = tileSession.dataTask(with: req) { data, resp, error in
                 box.obs = nil
-                if let data, let resp { cont.resume(returning: (data, resp)) }
+                // A transfer that errored (connection dropped mid-body) may
+                // still hand back partial bytes: never treat those as a tile.
+                if error == nil, let data, let resp { cont.resume(returning: (data, resp)) }
                 else { cont.resume(returning: nil) }
             }
             if let onProgress {
@@ -676,8 +765,16 @@ enum DEMFetcher {
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if code == 404 { return .ocean }            // genuinely no land tile here
         guard code == 200, !data.isEmpty else { return .failed }
-        if !useCopernicus { return .data(data) }
-        guard let converted = try? CopernicusDEM.convertToHGTGZ(tiff: data) else {
+        if !useCopernicus {
+            // Short body / wrong size: retryable, and never written to disk.
+            guard isIntactTileGZ(data) else {
+                NSLog("DEM tile %@ download incomplete (%d bytes) — not cached", name, data.count)
+                return .failed
+            }
+            return .data(data)
+        }
+        guard let converted = try? CopernicusDEM.convertToHGTGZ(tiff: data),
+              isIntactTileGZ(converted) else {
             return .failed   // truncated/changed upstream: retryable, never cached
         }
         return .data(converted)
@@ -692,9 +789,12 @@ enum DEMFetcher {
         // A cached HIGH-LATITUDE tile not written by the Copernicus converter
         // is a coarse pre-supplement skadi file (Iceland as melted blobs) —
         // treat it as a miss so it's refetched and overwritten, not served.
+        // Damaged files (see `isIntactTileGZ`) are never served either: a
+        // truncated tile used to stitch as a silent void and poison every
+        // later load of the area.
         let needsCopernicus = CopernicusDEM.coversTile(tLat: tLat)
         @Sendable func fresh(_ d: Data?) -> Data? {
-            guard let d else { return nil }
+            guard let d, isIntactTileGZ(d) else { return nil }
             return !needsCopernicus || CopernicusDEM.isConverted(d) ? d : nil
         }
         // Downloaded offline regions first (persistent), then the runtime cache.
@@ -702,8 +802,13 @@ enum DEMFetcher {
         if let d = fresh(regionData) { return .data(d) }
         let cacheData = try? Data(contentsOf: cacheURL)
         if let d = fresh(cacheData) { return .data(d) }
+        if let cacheData, !isIntactTileGZ(cacheData) {
+            NSLog("DEM tile %@ cache file damaged (%d bytes) — refetching", name, cacheData.count)
+            try? FileManager.default.removeItem(at: cacheURL)
+        }
         // Kept only as the offline fallback below — coarse beats a void.
-        let staleData = regionData ?? cacheData
+        // Only an INTACT coarse tile qualifies; a damaged one is no fallback.
+        let staleData = [regionData, cacheData].compactMap { $0 }.first(where: isIntactTileGZ)
 
         return await inflight.load(for: name) {
             // Re-check inside the deduped task: a racing caller may have finished
@@ -712,10 +817,13 @@ enum DEMFetcher {
             let load = await downloadTile(tLat: tLat, tLon: tLon, onProgress: onProgress)
             switch load {
             case .data(let data):
-                try? data.write(to: cacheURL)
-                // Heal a stale offline-region tile in place: the region keeps
-                // rendering offline, just with real 30 m terrain from now on.
-                if regionData != nil { try? data.write(to: regionURL) }
+                // Atomic (temp + rename): a kill or full disk mid-write leaves
+                // the old file or none — never a truncated one — and a
+                // concurrent reader never sees a half-written tile.
+                try? data.write(to: cacheURL, options: .atomic)
+                // Heal a stale/damaged offline-region tile in place: the region
+                // keeps rendering offline, with good terrain from now on.
+                if regionData != nil { try? data.write(to: regionURL, options: .atomic) }
             case .failed where staleData != nil:
                 // Offline with only a pre-supplement tile on disk: coarse
                 // terrain beats a void. `.stale` stitches like data but keeps
@@ -772,20 +880,20 @@ enum DEMFetcher {
         // skadi data — re-download instead of keeping/promoting it.
         let needsCopernicus = CopernicusDEM.coversTile(tLat: tLat)
         @Sendable func fresh(_ d: Data?) -> Data? {
-            guard let d else { return nil }
+            guard let d, isIntactTileGZ(d) else { return nil }
             return !needsCopernicus || CopernicusDEM.isConverted(d) ? d : nil
         }
         if let existing = fresh(try? Data(contentsOf: dest, options: .alwaysMapped)) {
             return existing.count                         // already downloaded
         }
         if let data = fresh(try? Data(contentsOf: hgtCacheDir.appendingPathComponent("\(name).hgt.gz"))) {
-            try? data.write(to: dest); return data.count  // promote from runtime cache
+            try? data.write(to: dest, options: .atomic); return data.count  // promote from runtime cache
         }
         switch await downloadTile(tLat: tLat, tLon: tLon) {
         case .ocean: return 0                             // ocean tile — nothing to store
         case .failed, .decoded, .stale: return nil
         case .data(let data):
-            try? data.write(to: dest)
+            try? data.write(to: dest, options: .atomic)
             return data.count
         }
     }
