@@ -325,6 +325,7 @@ enum DEMFetcher {
                     let name = tileName(tLat: t.tLat, tLon: t.tLon).name
                     return (t.tLat, t.tLon, await loadHGTData(
                         tLat: t.tLat, tLon: t.tLon,
+                        priority: tileDistanceMeters(lat: lat, lon: lon, tLat: t.tLat, tLon: t.tLon),
                         onProgress: onTileDownloadProgress.map { cb in
                             { frac in cb(name, frac) }
                         }))
@@ -698,15 +699,96 @@ enum DEMFetcher {
     }
     private static let inflight = InflightDownloads()
 
-    /// Tile-download session. The shared session's default of 6 connections per
-    /// host serialized a cold 16-tile fetch into ~3 waves against the S3 mirror
-    /// (which handles wide parallelism fine) — the limit, not bandwidth, was the
-    /// long pole of a cold move. One connection per tile of a worst-case fetch.
+    /// How many tile downloads may be on the wire at once. The shared
+    /// session's default of 6 connections per host serialized a cold fetch
+    /// into ~3 waves against the S3 mirror (which handles wide parallelism
+    /// fine) — the limit, not bandwidth, was the long pole of a cold move.
+    static let maxConcurrentTileDownloads = 16
+
+    /// Tile-download session. Its connection cap sits ABOVE
+    /// `maxConcurrentTileDownloads` on purpose: every request goes through
+    /// `downloadGate` first, so URLSession itself never has to queue one.
+    /// That matters because a task waiting for a connection still burns its
+    /// `timeoutInterval` — a cold load can want more tiles than the cap (18
+    /// at the demo viewpoint vs 16 connections), and on a link too slow to
+    /// finish one tile inside the timeout the queued requests failed without
+    /// ever being sent. Whichever tiles those were stitched as voids; when it
+    /// was the tile under the eye, the first scene was smeared bands.
+    static let tileSessionConnectionCap = maxConcurrentTileDownloads + 4
     private static let tileSession: URLSession = {
         let cfg = URLSessionConfiguration.default
-        cfg.httpMaximumConnectionsPerHost = 16
+        cfg.httpMaximumConnectionsPerHost = tileSessionConnectionCap
         return URLSession(configuration: cfg)
     }()
+
+    /// Admission gate for tile downloads: at most `limit` hold a slot, the
+    /// rest wait HERE — in our own queue, where no timeout is running —
+    /// and are admitted lowest `priority` value first (callers pass the
+    /// tile's distance from the eye, so the ground you stand on goes first).
+    ///
+    /// Grants are coalesced over a short window rather than made on arrival:
+    /// a cold load's requests arrive in a burst in task-scheduling order
+    /// (effectively random), and granting first-come would hand the slots to
+    /// whichever happened to arrive first instead of the nearest tiles.
+    actor DownloadGate {
+        private let limit: Int
+        private let coalesce: Duration
+        private var active = 0
+        private var seq = 0
+        private var waiters: [(priority: Double, seq: Int, cont: CheckedContinuation<Void, Never>)] = []
+        private var drainScheduled = false
+
+        init(limit: Int, coalesce: Duration = .milliseconds(20)) {
+            self.limit = max(1, limit)
+            self.coalesce = coalesce
+        }
+
+        /// Suspends until a slot is free. Every `acquire` must be paired
+        /// with exactly one `release`.
+        func acquire(priority: Double) async {
+            await withCheckedContinuation { cont in
+                seq += 1
+                waiters.append((priority, seq, cont))
+                guard !drainScheduled else { return }
+                drainScheduled = true
+                Task {
+                    try? await Task.sleep(for: coalesce)
+                    self.drainScheduled = false
+                    self.drain()
+                }
+            }
+        }
+
+        func release() {
+            active -= 1
+            drain()
+        }
+
+        private func drain() {
+            while active < limit, !waiters.isEmpty {
+                var best = 0
+                for i in waiters.indices.dropFirst()
+                where (waiters[i].priority, waiters[i].seq) < (waiters[best].priority, waiters[best].seq) {
+                    best = i
+                }
+                active += 1
+                waiters.remove(at: best).cont.resume()
+            }
+        }
+    }
+    private static let downloadGate = DownloadGate(limit: maxConcurrentTileDownloads)
+
+    /// Gate priority for work nobody is looking at yet (offline-region
+    /// downloads): behind every tile of a live viewpoint load.
+    private static let backgroundPriority = Double.greatestFiniteMagnitude
+
+    /// Meters from (lat, lon) to the nearest point of a degree tile — 0 for
+    /// the tile the point is in. `tLon` is in the caller's unwrapped domain.
+    static func tileDistanceMeters(lat: Double, lon: Double, tLat: Int, tLon: Int) -> Double {
+        let dLat = max(Double(tLat) - lat, 0, lat - Double(tLat + 1))
+        let dLon = max(Double(tLon) - lon, 0, lon - Double(tLon + 1))
+        return hypot(dLat * 111_320.0, dLon * 111_320.0 * max(cos(lat * .pi / 180), 0.01))
+    }
 
     /// One dataTask with byte-level progress via KVO on `task.progress` — the
     /// tiles are ~10 MB apiece, and completion-only ticking left the loading
@@ -714,7 +796,7 @@ enum DEMFetcher {
     /// to ≥3% steps so the observer doesn't spam the main queue.
     private static func downloadReportingProgress(
         _ req: URLRequest, onProgress: (@Sendable (Double) -> Void)?
-    ) async -> (Data, URLResponse)? {
+    ) async -> Transfer {
         await withCheckedContinuation { cont in
             final class Box: @unchecked Sendable {
                 var obs: NSKeyValueObservation?
@@ -725,8 +807,11 @@ enum DEMFetcher {
                 box.obs = nil
                 // A transfer that errored (connection dropped mid-body) may
                 // still hand back partial bytes: never treat those as a tile.
-                if error == nil, let data, let resp { cont.resume(returning: (data, resp)) }
-                else { cont.resume(returning: nil) }
+                if error == nil, let data, let resp {
+                    cont.resume(returning: .response(data, resp))
+                } else {
+                    cont.resume(returning: .error((error as? URLError)?.code))
+                }
             }
             if let onProgress {
                 box.obs = task.progress.observe(\.fractionCompleted) { p, _ in
@@ -740,47 +825,135 @@ enum DEMFetcher {
         }
     }
 
+    /// How one HTTP transfer ended, before any judgement about its body.
+    private enum Transfer: Sendable {
+        case response(Data, URLResponse)
+        case error(URLError.Code?)
+    }
+
+    /// One download attempt's verdict: a settled result, or a failure worth
+    /// another try right away.
+    private enum Attempt: Sendable {
+        case settled(TileLoad)
+        case retryable
+    }
+
+    /// Waits between a tile's download attempts (so 3 attempts in all).
+    private static let retryBackoffSeconds: [Double] = [1, 3]
+
+    /// Transport errors that another attempt seconds later can't fix, so
+    /// they fail at once: the device is offline (the failed-move fallback
+    /// must stay prompt), or the link went silent for a whole
+    /// `timeoutInterval` (retrying inline would triple a dead link's wait —
+    /// the scene's background repair picks those up instead).
+    static func isWorthRetrying(_ code: URLError.Code?) -> Bool {
+        switch code {
+        case .notConnectedToInternet?, .dataNotAllowed?, .internationalRoamingOff?,
+             .callIsActive?, .timedOut?, .cancelled?:
+            return false
+        default:
+            return true
+        }
+    }
+
     /// Download one degree tile from whichever source actually has ~30 m data
     /// there: skadi SRTM inside SRTM's 60°N–56°S coverage, Copernicus GLO-30
     /// beyond it (converted on the spot into the same `.hgt.gz` bytes — see
     /// `CopernicusDEM`). Every caller downstream of this sees one format.
-    private static func downloadTile(tLat: Int, tLon: Int,
+    ///
+    /// A dropped connection, a 5xx or a short body is retried after a brief
+    /// backoff before the tile is reported `.failed`: one hiccup on one of a
+    /// cold load's many transfers used to cost that tile outright.
+    private static func downloadTile(tLat: Int, tLon: Int, priority: Double,
                                      onProgress: (@Sendable (Double) -> Void)? = nil)
         async -> TileLoad {
+        var backoff = retryBackoffSeconds.makeIterator()
+        while true {
+            switch await attemptTileDownload(tLat: tLat, tLon: tLon, priority: priority,
+                                             onProgress: onProgress) {
+            case .settled(let load):
+                return load
+            case .retryable:
+                guard let wait = backoff.next() else { return .failed }
+                try? await Task.sleep(for: .seconds(wait))
+            }
+        }
+    }
+
+    /// Debug (-failTile N48W122): that tile's downloads fail for the first
+    /// 12 s after its first attempt, as if its connection kept dropping —
+    /// exercises the inline retries and the scene's background repair
+    /// without a bad network. Returns true while the tile should fail.
+    private static let debugFailTile: String? = {
+        let args = ProcessInfo.processInfo.arguments
+        guard let i = args.firstIndex(of: "-failTile"), i + 1 < args.count else { return nil }
+        return args[i + 1]
+    }()
+    private static let debugFailLock = NSLock()
+    private static var debugFailSince: Date?
+    private static func debugShouldFail(_ name: String) -> Bool {
+        guard name == debugFailTile else { return false }
+        debugFailLock.lock(); defer { debugFailLock.unlock() }
+        let since = debugFailSince ?? Date()
+        debugFailSince = since
+        return Date().timeIntervalSince(since) < 12
+    }
+
+    private static func attemptTileDownload(tLat: Int, tLon: Int, priority: Double,
+                                            onProgress: (@Sendable (Double) -> Void)?)
+        async -> Attempt {
         let useCopernicus = CopernicusDEM.coversTile(tLat: tLat)
         let (folder, name) = tileName(tLat: tLat, tLon: tLon)
         let url = useCopernicus
             ? CopernicusDEM.url(tLat: tLat, tLon: tLon)
             : URL(string: "https://elevation-tiles-prod.s3.amazonaws.com/skadi/\(folder)/\(name).hgt.gz")
-        guard let url else { return .failed }
-        NSLog("DEM tile download: %@ (%@)", name, useCopernicus ? "copernicus" : "srtm")
+        guard let url else { return .settled(.failed) }
+        if debugShouldFail(name) {
+            NSLog("DEM tile %@: simulated failure (-failTile)", name)
+            return .retryable
+        }
         var req = URLRequest(url: url)
+        // An IDLE timeout — and it runs from `resume()`, which is why the
+        // request must not be created until the gate has a slot for it.
         req.timeoutInterval = useCopernicus ? 120 : 60   // COGs run ~2× the bytes
+        await downloadGate.acquire(priority: priority)
+        NSLog("DEM tile download: %@ (%@)", name, useCopernicus ? "copernicus" : "srtm")
         // NOTE: concurrent requesters share the deduped task around this, so
         // only the FIRST caller's progress closure streams — the other tier's
         // copy of a shared tile still ticks its completion unit as ever.
-        guard let (data, resp) = await downloadReportingProgress(req, onProgress: onProgress) else {
-            return .failed                          // offline / timeout: retryable
+        let transfer = await downloadReportingProgress(req, onProgress: onProgress)
+        await downloadGate.release()
+        let data: Data, resp: URLResponse
+        switch transfer {
+        case .response(let d, let r):
+            (data, resp) = (d, r)
+        case .error(let code):
+            NSLog("DEM tile %@ transfer failed (%d)", name, code?.rawValue ?? 0)
+            return isWorthRetrying(code) ? .retryable : .settled(.failed)
         }
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        if code == 404 { return .ocean }            // genuinely no land tile here
-        guard code == 200, !data.isEmpty else { return .failed }
+        if code == 404 { return .settled(.ocean) }  // genuinely no land tile here
+        guard code == 200, !data.isEmpty else {
+            NSLog("DEM tile %@ HTTP %d", name, code)
+            // 5xx / throttling passes; any other status won't change on a retry.
+            return (code >= 500 || code == 429 || code == 408) ? .retryable : .settled(.failed)
+        }
         if !useCopernicus {
             // Short body / wrong size: retryable, and never written to disk.
             guard isIntactTileGZ(data) else {
                 NSLog("DEM tile %@ download incomplete (%d bytes) — not cached", name, data.count)
-                return .failed
+                return .retryable
             }
-            return .data(data)
+            return .settled(.data(data))
         }
         guard let converted = try? CopernicusDEM.convertToHGTGZ(tiff: data),
               isIntactTileGZ(converted) else {
-            return .failed   // truncated/changed upstream: retryable, never cached
+            return .retryable   // truncated/changed upstream: never cached
         }
-        return .data(converted)
+        return .settled(.data(converted))
     }
 
-    private static func loadHGTData(tLat: Int, tLon: Int,
+    private static func loadHGTData(tLat: Int, tLon: Int, priority: Double,
                                     onProgress: (@Sendable (Double) -> Void)? = nil)
         async -> TileLoad {
         let name = tileName(tLat: tLat, tLon: tLon).name
@@ -814,7 +987,8 @@ enum DEMFetcher {
             // Re-check inside the deduped task: a racing caller may have finished
             // (and written the cache) between our miss above and getting here.
             if let cached = fresh(try? Data(contentsOf: cacheURL)) { return .data(cached) }
-            let load = await downloadTile(tLat: tLat, tLon: tLon, onProgress: onProgress)
+            let load = await downloadTile(tLat: tLat, tLon: tLon, priority: priority,
+                                          onProgress: onProgress)
             switch load {
             case .data(let data):
                 // Atomic (temp + rename): a kill or full disk mid-write leaves
@@ -832,6 +1006,51 @@ enum DEMFetcher {
             default: break
             }
             return load
+        }
+    }
+
+    // MARK: Repairing an incomplete load
+
+    /// Whether a usable copy of this degree tile is already on this device.
+    /// Maps the file instead of reading it: the integrity check only touches
+    /// the gzip header and trailer.
+    private static func hasLocalTile(tLat: Int, tLon: Int) -> Bool {
+        if decodedCache.object(forKey: "\(tLat),\(tLon)" as NSString) != nil { return true }
+        let name = tileName(tLat: tLat, tLon: tLon).name
+        let needsCopernicus = CopernicusDEM.coversTile(tLat: tLat)
+        for dir in [regionStoreDir, hgtCacheDir] {
+            let url = dir.appendingPathComponent("\(name).hgt.gz")
+            guard let d = try? Data(contentsOf: url, options: .alwaysMapped),
+                  isIntactTileGZ(d) else { continue }
+            if !needsCopernicus || CopernicusDEM.isConverted(d) { return true }
+        }
+        return false
+    }
+
+    /// Re-attempt the degree tiles of this box that a previous `fetch` could
+    /// not get, WITHOUT stitching anything: true once every tile is on disk
+    /// (or confirmed ocean), so the caller can run the real `fetch` knowing
+    /// it will come back complete. Cheap to call repeatedly — tiles already
+    /// on disk cost a mapped header check, not a 10 MB read.
+    static func downloadMissingTiles(lat: Double, lon: Double, radiusMeters: Double) async -> Bool {
+        if ProcessInfo.processInfo.arguments.contains("-failFetches") { return false }
+        let needed = neededTiles(lat: lat, lon: lon, radiusMeters: radiusMeters)
+        return await withTaskGroup(of: Bool.self) { group in
+            for t in needed {
+                group.addTask {
+                    if hasLocalTile(tLat: t.tLat, tLon: t.tLon) { return true }
+                    let load = await loadHGTData(
+                        tLat: t.tLat, tLon: t.tLon,
+                        priority: tileDistanceMeters(lat: lat, lon: lon, tLat: t.tLat, tLon: t.tLon))
+                    switch load {
+                    case .data, .decoded, .ocean: return true
+                    case .failed, .stale: return false
+                    }
+                }
+            }
+            var all = true
+            for await ok in group where !ok { all = false }
+            return all
         }
     }
 
@@ -889,7 +1108,7 @@ enum DEMFetcher {
         if let data = fresh(try? Data(contentsOf: hgtCacheDir.appendingPathComponent("\(name).hgt.gz"))) {
             try? data.write(to: dest, options: .atomic); return data.count  // promote from runtime cache
         }
-        switch await downloadTile(tLat: tLat, tLon: tLon) {
+        switch await downloadTile(tLat: tLat, tLon: tLon, priority: backgroundPriority) {
         case .ocean: return 0                             // ocean tile — nothing to store
         case .failed, .decoded, .stale: return nil
         case .data(let data):

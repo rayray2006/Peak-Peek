@@ -1719,3 +1719,109 @@ final class DEMSnapshotCommitTests: XCTestCase {
         XCTAssertNil(DEMFetcher.readLastRegion(in: dir))
     }
 }
+
+/// The admission gate in front of tile downloads. A cold load can want more
+/// tiles than there are connections; the surplus must wait in the gate (no
+/// timeout running) and be admitted nearest-tile-first — not sit in
+/// URLSession's queue, where a request times out without ever being sent.
+final class DEMDownloadGateTests: XCTestCase {
+    private actor Log {
+        var order: [Int] = []
+        var active = 0, peak = 0
+        func enter(_ id: Int) { order.append(id); active += 1; peak = max(peak, active) }
+        func leave() { active -= 1 }
+    }
+
+    func testNeverExceedsLimitAndAdmitsEveryone() async {
+        let gate = DEMFetcher.DownloadGate(limit: 3)
+        let log = Log()
+        await withTaskGroup(of: Void.self) { group in
+            for id in 0..<12 {
+                group.addTask {
+                    await gate.acquire(priority: Double(id))
+                    await log.enter(id)
+                    try? await Task.sleep(for: .milliseconds(15))
+                    await log.leave()
+                    await gate.release()
+                }
+            }
+        }
+        let (order, peak) = await (log.order, log.peak)
+        XCTAssertEqual(order.count, 12)
+        XCTAssertLessThanOrEqual(peak, 3)
+    }
+
+    func testBurstIsAdmittedNearestFirstWhateverTheArrivalOrder() async {
+        // One slot, a generous coalescing window: every request of the burst
+        // is waiting before the first grant, so the order must be by
+        // priority alone — arrival order here is deliberately the reverse.
+        let gate = DEMFetcher.DownloadGate(limit: 1, coalesce: .milliseconds(300))
+        let log = Log()
+        await withTaskGroup(of: Void.self) { group in
+            for id in [5, 4, 3, 2, 1, 0] {
+                group.addTask {
+                    await gate.acquire(priority: Double(id) * 1000)
+                    await log.enter(id)
+                    await log.leave()
+                    await gate.release()
+                }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        let order = await log.order
+        XCTAssertEqual(order, [0, 1, 2, 3, 4, 5])
+    }
+
+    func testEqualPrioritiesKeepArrivalOrder() async {
+        let gate = DEMFetcher.DownloadGate(limit: 1, coalesce: .milliseconds(300))
+        let log = Log()
+        await withTaskGroup(of: Void.self) { group in
+            for id in 0..<5 {
+                group.addTask {
+                    await gate.acquire(priority: 7)
+                    await log.enter(id)
+                    await log.leave()
+                    await gate.release()
+                }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        let order = await log.order
+        XCTAssertEqual(order, [0, 1, 2, 3, 4])
+    }
+
+    func testSessionNeverHasToQueueBehindItsConnectionCap() {
+        // The invariant the whole fix rests on.
+        XCTAssertGreaterThan(DEMFetcher.tileSessionConnectionCap,
+                             DEMFetcher.maxConcurrentTileDownloads)
+    }
+}
+
+final class DEMDownloadRetryTests: XCTestCase {
+    func testTileUnderTheEyeIsDistanceZeroAndNeighboursRankByGap() {
+        // The demo viewpoint: inside N48W122, 0.08° (~5.9 km) west of N48W121.
+        let lat = 48.50, lon = -121.08
+        XCTAssertEqual(DEMFetcher.tileDistanceMeters(lat: lat, lon: lon, tLat: 48, tLon: -122), 0)
+        let east = DEMFetcher.tileDistanceMeters(lat: lat, lon: lon, tLat: 48, tLon: -121)
+        XCTAssertEqual(east, 0.08 * 111_320 * cos(lat * .pi / 180), accuracy: 1)
+        let north = DEMFetcher.tileDistanceMeters(lat: lat, lon: lon, tLat: 49, tLon: -122)
+        XCTAssertEqual(north, 0.5 * 111_320, accuracy: 1)
+        let corner = DEMFetcher.tileDistanceMeters(lat: lat, lon: lon, tLat: 49, tLon: -119)
+        XCTAssertGreaterThan(corner, north)
+        XCTAssertGreaterThan(north, east)
+    }
+
+    func testOnlyFailuresARetryCanFixAreRetried() {
+        // Dropped mid-transfer, refused, DNS blip, no code at all: try again.
+        for code: URLError.Code? in [.networkConnectionLost, .cannotConnectToHost,
+                                     .dnsLookupFailed, .secureConnectionFailed, nil] {
+            XCTAssertTrue(DEMFetcher.isWorthRetrying(code), "\(String(describing: code))")
+        }
+        // Offline must fail at once (the failed-move fallback stays prompt),
+        // and a whole silent timeout must not be tripled inline.
+        for code: URLError.Code? in [.notConnectedToInternet, .dataNotAllowed,
+                                     .internationalRoamingOff, .timedOut, .cancelled] {
+            XCTAssertFalse(DEMFetcher.isWorthRetrying(code), "\(String(describing: code))")
+        }
+    }
+}

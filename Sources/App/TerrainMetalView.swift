@@ -902,6 +902,10 @@ struct TerrainMetalView: UIViewRepresentable {
             if let q = queuedRequest {
                 queuedRequest = nil
                 requestViewpoint(lat: q.lat, lon: q.lon, summitTarget: q.target)
+            } else if let repaired = pendingRepair {
+                // Complete tiles arrived while this bake was in flight.
+                pendingRepair = nil
+                installRepairedTiles(repaired)
             } else if ringLandedMidBake {
                 // The far-horizon ring arrived after this bake's bands encoded:
                 // top the panorama up quietly so distant silhouettes appear.
@@ -1062,6 +1066,9 @@ struct TerrainMetalView: UIViewRepresentable {
         private var needsRebakeOnActivate = false
 
         @objc private func appDidBecomeActive() {
+            // A repair that ran out of attempts (long offline) tries again
+            // whenever the app comes back to the front.
+            if incompleteLoad != nil, repairTask == nil, pendingRepair == nil { scheduleRepair() }
             // A depth pass that failed in the background re-judges label
             // visibility now (a full rebake below covers it on its own).
             if anchorRetryOnActivate {
@@ -1569,6 +1576,7 @@ struct TerrainMetalView: UIViewRepresentable {
                 var nearTile: DEMTile?
                 var farTile: DEMTile?
                 var fromNetwork = false
+                var incomplete = false
                 let failure = "No elevation data for this area — check your connection and try again."
                 // Instant-open fast path: reuse the last region's prebuilt tiles if they
                 // cover this point — a flat disk read (<1 s) vs a ~10 s network + stitch.
@@ -1642,7 +1650,8 @@ struct TerrainMetalView: UIViewRepresentable {
                         // not become the instant-open snapshot — that turned a
                         // Wi-Fi hiccup into flat ocean across launches.
                         fromNetwork = nearResult.complete && farResult.complete
-                        if !fromNetwork { NSLog("DEM fetch incomplete (transient tile failures) — not snapshotting") }
+                        incomplete = !fromNetwork
+                        if incomplete { NSLog("DEM fetch incomplete (transient tile failures) — not snapshotting; repair scheduled") }
                     } catch {
                         // A cancelled move throws out of the URLSession awaits:
                         // stop dead — no bundled fallback, no failure report
@@ -1678,7 +1687,8 @@ struct TerrainMetalView: UIViewRepresentable {
                 guard stillWanted else { return }
                 let tex = tile.makeTexture(device: device)
                 let farTex = (farTile?.makeTexture(device: device))
-                NSLog("DEM ready in %.0f ms (%@)", Self.ms(since: t0), fromNetwork ? "fetch" : "snapshot")
+                NSLog("DEM ready in %.0f ms (%@)", Self.ms(since: t0),
+                      fromNetwork ? "fetch" : (incomplete ? "fetch, incomplete" : "snapshot"))
                 // Snapshot a freshly fetched region for an instant next launch.
                 if fromNetwork { DEMFetcher.saveLastRegion(near: tile, far: farTile) }
                 await MainActor.run {
@@ -1687,6 +1697,13 @@ struct TerrainMetalView: UIViewRepresentable {
                     self.demGeneration &+= 1     // tiles swapped: the pre-move
                     self.dem = tile              // scalars can no longer be
                     self.demFar = farTile        // restored by a cancel
+                    // New tiles: any repair of the old ones is moot. If THESE
+                    // came back with a degree tile missing, start repairing.
+                    self.repairTask?.cancel()
+                    self.repairTask = nil
+                    self.pendingRepair = nil
+                    self.incompleteLoad = incomplete ? (lat, lon, self.demGeneration) : nil
+                    if incomplete { self.scheduleRepair() }
                     self.onDEMTiles(tile, farTile)
                     self.renderer?.heightTexture = tex
                     self.renderer?.farHeightTexture = farTex
@@ -1705,6 +1722,124 @@ struct TerrainMetalView: UIViewRepresentable {
                         self.finishReload()
                     }
                 }
+            }
+        }
+
+        // MARK: Incomplete-load repair
+
+        /// Set while the tiles on screen were stitched with a degree tile
+        /// MISSING (its download failed transiently): the center of that
+        /// fetch and the `demGeneration` of the tiles it produced. The
+        /// missing square is void-filled from its row neighbours, which
+        /// renders as smooth one-axis bands — acceptable for seconds, not
+        /// as the scene you are left with. Nothing used to retry: the load
+        /// was merely kept out of the caches, and re-requesting the same
+        /// spot dedupes to a no-op, so the bands stayed until you moved.
+        private var incompleteLoad: (lat: Double, lon: Double, tilesGen: Int)?
+        private var repairTask: Task<Void, Never>?
+        /// Complete tiles that arrived while a bake was in flight; installed
+        /// by `finishReload`.
+        private var pendingRepair: RepairedTiles?
+        private struct RepairedTiles {
+            let near: DEMTile, far: DEMTile
+            let nearTex: MTLTexture?, farTex: MTLTexture?
+            let tilesGen: Int
+        }
+        /// Waits before each repair attempt. ~4 min in all, then the next
+        /// app activation starts over (see `appDidBecomeActive`).
+        private static let repairDelays: [Double] = [4, 10, 20, 40, 60, 60, 60]
+
+        /// Keep re-attempting the missing tiles of `incompleteLoad` in the
+        /// background and, once every tile is on disk, restitch both tiers
+        /// and swap the complete terrain in under the live scene. Silent
+        /// throughout — no loading card: the scene stays up and pannable,
+        /// then corrects itself in one atomic swap.
+        private func scheduleRepair() {
+            repairTask?.cancel()
+            guard let load = incompleteLoad, let device = view?.device else { return }
+            repairTask = Task { [weak self] in
+                for delay in Self.repairDelays {
+                    try? await Task.sleep(for: .seconds(delay))
+                    if Task.isCancelled { return }
+                    let stillWanted = await MainActor.run { [weak self] in
+                        self?.incompleteLoad?.tilesGen == load.tilesGen
+                            && self?.demGeneration == load.tilesGen
+                    }
+                    guard stillWanted else { return }
+                    // Downloads only — no stitch until every tile is in hand
+                    // (the far box is a superset of the near one).
+                    guard await DEMFetcher.downloadMissingTiles(
+                        lat: load.lat, lon: load.lon, radiusMeters: Self.farRadius) else {
+                        NSLog("DEM repair: tiles still missing after a %.0f s wait", delay)
+                        continue
+                    }
+                    async let near = DEMFetcher.fetch(lat: load.lat, lon: load.lon,
+                                                      radiusMeters: Self.nearRadius, maxGrid: Self.nearMaxGrid)
+                    async let far = DEMFetcher.fetch(lat: load.lat, lon: load.lon,
+                                                     radiusMeters: Self.farRadius, maxGrid: Self.farMaxGrid)
+                    guard let n = try? await near, let f = try? await far,
+                          n.complete, f.complete else { continue }
+                    if Task.isCancelled { return }
+                    let repaired = RepairedTiles(
+                        near: n.tile, far: f.tile,
+                        nearTex: n.tile.makeTexture(device: device),
+                        farTex: f.tile.makeTexture(device: device),
+                        tilesGen: load.tilesGen)
+                    await MainActor.run { [weak self] in
+                        guard !Task.isCancelled else { return }
+                        self?.repairTask = nil
+                        self?.installRepairedTiles(repaired)
+                    }
+                    return
+                }
+                NSLog("DEM repair: out of attempts — resumes when the app is next activated")
+                await MainActor.run { [weak self] in
+                    guard !Task.isCancelled else { return }
+                    self?.repairTask = nil
+                }
+            }
+        }
+
+        /// Swap repaired tiles in under the CURRENT viewpoint (which may have
+        /// moved within the region since the incomplete load) and re-bake.
+        /// Mirrors the fetch install in `requestViewpoint`, minus the
+        /// progress reports. Main thread only.
+        private func installRepairedTiles(_ r: RepairedTiles) {
+            // The tiles this repair was for are gone (a later fetch replaced
+            // them): nothing to fix.
+            guard r.tilesGen == demGeneration, incompleteLoad?.tilesGen == r.tilesGen else { return }
+            guard !isReloading, let at = lastRequested else {
+                pendingRepair = r               // lands when the bake settles
+                return
+            }
+            NSLog("DEM repair: missing tiles recovered — swapping in complete terrain")
+            incompleteLoad = nil
+            DEMFetcher.saveLastRegion(near: r.near, far: r.far)
+            // A move like any other from here on: requests arriving during
+            // the re-bake queue behind it, and its completions are guarded
+            // on the generation so a cancel can orphan them.
+            isReloading = true
+            moveGeneration &+= 1
+            let gen = moveGeneration
+            moveMutatedScene = true
+            demGeneration &+= 1
+            dem = r.near
+            demFar = r.far
+            onDEMTiles(r.near, r.far)
+            renderer?.heightTexture = r.nearTex
+            renderer?.farHeightTexture = r.farTex
+            // The ground under the eye was void fill: re-stand on the real one.
+            let eye = summitSnappedEye(lat: at.lat, lon: at.lon, tile: r.near)
+            refLat = eye.lat; refLon = eye.lon
+            groundElev = eye.elev
+            recomputeCamElev()
+            rebuildSky()
+            updateFarHorizon()
+            bakeProgressive(progressFrom: 0, reportProgress: false) {
+                guard gen == self.moveGeneration else { return }   // cancelled
+                self.report(.ready)
+                self.reportEye()
+                self.finishReload()
             }
         }
 
