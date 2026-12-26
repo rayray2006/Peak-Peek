@@ -467,11 +467,16 @@ struct RootScreen: View {
             // it couldn't show over the loading screen anyway). Once only —
             // after that it's in the menu under Info.
             if !infoCardSeen {
-                infoCardSeen = true
                 // Let the terrain land first, THEN pop the how-to card over it —
                 // the beat's pause makes the scene register as "opened" before the
                 // card greets you, rather than the card being there from frame one.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { showInfo = true }
+                // Marked seen only as it shows: quitting during the pause
+                // used to spend the one-time greeting unseen.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                    guard !infoCardSeen else { return }
+                    infoCardSeen = true
+                    showInfo = true
+                }
             }
             if let sheet = debugPendingSheet {
                 debugPendingSheet = nil
@@ -656,6 +661,11 @@ struct RootScreen: View {
                     TextField("Name this spot", text: $saveLocationName)
                         .font(PPFont.ui(15))
                         .autocorrectionDisabled()
+                        .submitLabel(.done)
+                        .onSubmit {
+                            saveCurrentLocation()
+                            showSaveLocation = false
+                        }
                         .padding(.horizontal, 14)
                         .frame(height: 44)
                         .background(
@@ -684,65 +694,72 @@ struct RootScreen: View {
         }
     }
 
-    /// The Info card (menu ▸ Info): a CENTERED modal in the card language —
-    /// paper, radius 16, hairline, soft shadow — over a dimming scrim that
-    /// dismisses on tap. Placeholder body for now; the how-to-use content
-    /// lands here later.
+    /// The Info card (menu ▸ Info, and once on first launch): a CENTERED modal
+    /// in the card language — paper, radius 16, hairline, soft shadow — over a
+    /// dimming scrim that dismisses on tap.
+    ///
+    /// It sizes itself to the WINDOW, not to size classes (the Duo's screens
+    /// don't map onto phone portrait/landscape): the how-to page takes the
+    /// first layout that fits between the vertical insets — one column, then
+    /// two side by side — and only scrolls when neither does. The card always
+    /// hugs its content, so it is never taller than it needs to be.
     @ViewBuilder private var infoPanel: some View {
         if showInfo {
             ZStack {
                 Color.black.opacity(0.25)
-                    .onTapGesture { showInfo = false; showInfoCredits = false }
-                VStack(alignment: .leading, spacing: 12) {
-                    Text(showInfoCredits ? "Data & licenses" : "How to use Peak-Peek")
-                        .font(PPFont.ui(18, .semibold))
-                        .foregroundStyle(TopoStyle.inkColor)
-                        .padding(.trailing, 28)
-                    // Portrait hugs its content (five terse tips clear the fold),
-                    // so the card is only ever as tall as it needs to be. Only
-                    // landscape — where the height truly can't exist — gets the
-                    // scroller (greedy, so it's capped). The credits page always
-                    // scrolls: its license text is long by design.
+                    .onTapGesture { dismissInfo() }
+                    .accessibilityHidden(true)
+                Group {
                     if showInfoCredits {
-                        ScrollView(.vertical, showsIndicators: false) { DataCreditsContent() }
-                            .frame(maxHeight: isChromeLandscape ? 260 : 460)
-                        Button {
-                            showInfoCredits = false
-                        } label: {
-                            Label("Back", systemImage: "chevron.left")
-                                .font(PPFont.ui(13, .medium))
-                                .foregroundStyle(TopoStyle.inkColor.opacity(0.6))
+                        infoCard(title: "Data & licenses", maxWidth: Self.infoCardWidth) {
+                            // The license text is long by design: this page
+                            // always scrolls, capped so the card stays a card.
+                            ScrollView(.vertical, showsIndicators: false) {
+                                DataCreditsContent()
+                                    .padding(.horizontal, Self.infoCardInset)
+                            }
+                            .frame(maxHeight: 460)
+                            Button {
+                                showInfoCredits = false
+                            } label: {
+                                Label("Back", systemImage: "chevron.left")
+                                    .font(PPFont.ui(13, .medium))
+                                    .foregroundStyle(TopoStyle.inkColor.opacity(0.6))
+                                    .frame(height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.horizontal, Self.infoCardInset)
+                            .padding(.top, 4)
+                            .padding(.bottom, 6)
                         }
-                        .buttonStyle(.plain)
-                    } else if isChromeLandscape {
-                        ScrollView(.vertical, showsIndicators: false) { infoTips }
-                            .frame(maxHeight: 260)
                     } else {
-                        infoTips
+                        ViewThatFits(in: .vertical) {
+                            infoCard(title: Self.infoTitle, maxWidth: Self.infoCardWidth) {
+                                infoTips(columns: 1)
+                            }
+                            infoCard(title: Self.infoTitle, maxWidth: Self.infoCardWideWidth) {
+                                infoTips(columns: 2)
+                            }
+                            // Neither fits (small phones on their side): scroll
+                            // the layout that suits the window's shape.
+                            infoCard(title: Self.infoTitle,
+                                     maxWidth: infoWindowIsWide ? Self.infoCardWideWidth : Self.infoCardWidth) {
+                                ScrollView(.vertical) {
+                                    infoTips(columns: infoWindowIsWide ? 2 : 1)
+                                }
+                                .scrollBounceBehavior(.basedOnSize)
+                            }
+                        }
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 18)
+                // 20 pt off the screen edges — the same margin the capsules,
+                // location card and mini-map keep.
                 .padding(.horizontal, 20)
-                .background(TopoStyle.paperColor, in: RoundedRectangle(cornerRadius: 16))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16)
-                        .strokeBorder(TopoStyle.hairline(0.12), lineWidth: 1)
-                )
-                .shadow(color: .black.opacity(0.18), radius: 22, y: 10)
-                .overlay(alignment: .topTrailing) {
-                    Button { showInfo = false; showInfoCredits = false } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(TopoStyle.inkColor.opacity(0.5))
-                            .frame(width: 32, height: 32)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .padding(2)
-                }
-                .frame(maxWidth: 420)
-                .padding(.horizontal, 28)
+                .padding(.vertical, infoCardVerticalInset)
+                .animation(.easeInOut(duration: 0.2), value: showInfoCredits)
+                .accessibilityAddTraits(.isModal)
+                .accessibilityAction(.escape) { dismissInfo() }
                 // The card scales in; the scrim (below) just fades. Hoisting
                 // ignoresSafeArea to the whole ZStack means the grey is one
                 // full-screen layer from the first frame — it covers top to
@@ -755,54 +772,172 @@ struct RootScreen: View {
         }
     }
 
-    /// The five how-to tips, shared by the portrait (hug) and landscape (scroll)
-    /// layouts of the Info card.
-    @ViewBuilder private var infoTips: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            infoTip("arrow.down.circle", "Download your area first",
-                    "Grab your region in Offline before a trip — loads go instant and work offline.")
-            infoTip("hand.draw", "Line it up by hand",
-                    "The compass is rough. Swipe to turn the overlay, up or down to raise it — easiest, drag the drawn sun or moon onto the real one. Realign snaps back.")
-            infoTip("hand.tap", "Tap the dots",
-                    "Each dot is a peak, pass or lake — tap for name, distance, and if it's visible. Save, mark Been, or View from its summit.")
-            infoTip("map", "Go anywhere",
-                    "The mini-map opens a world map — drop a pin to view from anywhere. Use GPS brings you home.")
-            infoTip("clock", "Scrub the day",
-                    "The Time card moves the sun; the ↑ and ↓ tags mark when it clears your ridges.")
-            // Required attributions (OSM ODbL, GeoNames, HYG, OFL) live one
-            // quiet tap away — see DataCreditsContent.
-            Button {
-                showInfoCredits = true
-            } label: {
-                Text("Data & licenses")
-                    .font(PPFont.mono(11))
-                    .foregroundStyle(TopoStyle.inkColor.opacity(0.45))
-                    .underline()
+    private static let infoTitle = "How to use Peak-Peek"
+    /// One-column card width, and the two-column one for short, wide windows.
+    private static let infoCardWidth: CGFloat = 420
+    private static let infoCardWideWidth: CGFloat = 680
+    /// The card's inner margin, shared by the title, the tips and the credits.
+    private static let infoCardInset: CGFloat = 20
+
+    /// Room the card leaves at BOTH ends of the screen: the larger system
+    /// inset plus a margin. Symmetric on purpose — the panel ignores the safe
+    /// area (see above), and a centred card stays clear of the island and the
+    /// home indicator whichever end they are on (the turned-around Duo
+    /// mirrors them).
+    private var infoCardVerticalInset: CGFloat {
+        max(displayChrome.safeTop, displayChrome.safeBottom) + 10
+    }
+
+    /// Wide enough for the two-column tips (phone landscape, the Duo's outer
+    /// screen on its side).
+    private var infoWindowIsWide: Bool {
+        displayChrome.windowSize.width >= 600
+            && displayChrome.windowSize.width > displayChrome.windowSize.height
+    }
+
+    private func dismissInfo() {
+        showInfo = false
+        showInfoCredits = false
+    }
+
+    /// The Info card's shell: a 44 pt title band — so the close button is a
+    /// full-size target sitting on the title's own centre line — over `content`.
+    private func infoCard<Content: View>(title: String, maxWidth: CGFloat,
+                                         @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Text(title)
+                    .font(PPFont.ui(18, .semibold))
+                    .foregroundStyle(TopoStyle.inkColor)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 0)
+                Button { dismissInfo() } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(TopoStyle.inkColor.opacity(0.5))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close")
             }
-            .buttonStyle(.plain)
-            .padding(.top, 2)
+            .padding(.leading, Self.infoCardInset)
+            // (44 − glyph) / 2 + 4 puts the ✕ the same 20 pt in from the
+            // card's edge as the text is on the other side.
+            .padding(.trailing, 4)
+            .padding(.top, 8)
+            .padding(.bottom, 4)
+            content()
         }
-        .padding(.trailing, 4)
+        .frame(maxWidth: maxWidth, alignment: .leading)
+        .background(TopoStyle.paperColor, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .strokeBorder(TopoStyle.hairline(0.12), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.18), radius: 22, y: 10)
+    }
+
+    private struct InfoTip {
+        let symbol: String
+        let title: String
+        let body: String
+    }
+
+    private static let infoTipItems: [InfoTip] = [
+        InfoTip(symbol: "arrow.down.circle", title: "Download your area first",
+                body: "Grab your region in Offline before a trip — loads go instant and work offline."),
+        InfoTip(symbol: "hand.draw", title: "Line it up by hand",
+                body: "The compass is rough. Swipe to turn the overlay, up or down to raise it — easiest, drag the drawn sun or moon onto the real one. Realign snaps back."),
+        InfoTip(symbol: "hand.tap", title: "Tap the dots",
+                body: "Each dot is a peak, pass or lake — tap for name, distance, and if it's visible. Save, mark Been, or View from its summit."),
+        InfoTip(symbol: "map", title: "Go anywhere",
+                body: "The mini-map opens a world map — drop a pin to view from anywhere. Use GPS brings you home."),
+        InfoTip(symbol: "clock", title: "Scrub the day",
+                body: "The Time card moves the sun; the ↑ and ↓ tags mark when it clears your ridges."),
+    ]
+
+    /// The five how-to tips and the credits link, in one column or two. In two
+    /// the link drops to the foot of the shorter (first) column, level with
+    /// the last tip beside it.
+    @ViewBuilder private func infoTips(columns: Int) -> some View {
+        let tips = Self.infoTipItems
+        Group {
+            if columns == 2 {
+                HStack(alignment: .top, spacing: 28) {
+                    VStack(alignment: .leading, spacing: 16) {
+                        ForEach(tips.prefix(2), id: \.title) { infoTip($0) }
+                        Spacer(minLength: 0)
+                        infoCreditsLink
+                            .accessibilitySortPriority(-1)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    VStack(alignment: .leading, spacing: 16) {
+                        ForEach(tips.dropFirst(2), id: \.title) { infoTip($0) }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                }
+                // Both columns take the taller one's height (so the link can
+                // sit at the foot) without the row growing past its content.
+                .fixedSize(horizontal: false, vertical: true)
+            } else {
+                VStack(alignment: .leading, spacing: 16) {
+                    ForEach(tips, id: \.title) { infoTip($0) }
+                    infoCreditsLink
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(.horizontal, Self.infoCardInset)
+        .padding(.top, 2)
+        .padding(.bottom, Self.infoCardInset)
+    }
+
+    /// Required attributions (OSM ODbL, GeoNames, HYG, OFL) live one quiet
+    /// tap away — see DataCreditsContent. The label stays small; the tap
+    /// target around it is full-size.
+    private var infoCreditsLink: some View {
+        Button {
+            showInfoCredits = true
+        } label: {
+            Text("Data & licenses")
+                .font(PPFont.mono(11))
+                .foregroundStyle(TopoStyle.inkColor.opacity(0.45))
+                .underline()
+                .padding(.vertical, 15)
+                .padding(.trailing, 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.vertical, -15)
+        .padding(.trailing, -24)
     }
 
     /// One Info-card tip: SF symbol beside a semibold title over a quiet body.
-    private func infoTip(_ symbol: String, _ title: String, _ body: String) -> some View {
+    /// The symbol is centred in a fixed box the height of the title's line:
+    /// every tip's text starts on the same edge, and a tall glyph (the hands)
+    /// can't push its row down out of step with the others.
+    private func infoTip(_ tip: InfoTip) -> some View {
         HStack(alignment: .top, spacing: 12) {
-            Image(systemName: symbol)
+            Image(systemName: tip.symbol)
                 .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(TopoStyle.inkColor.opacity(0.75))
-                .frame(width: 22, alignment: .center)
-                .padding(.top, 1)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
+                .frame(width: 20, height: 18)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(tip.title)
                     .font(PPFont.ui(14, .semibold))
                     .foregroundStyle(TopoStyle.inkColor)
-                Text(body)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(tip.body)
                     .font(PPFont.ui(13))
                     .foregroundStyle(TopoStyle.inkColor.opacity(0.62))
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+        .accessibilityElement(children: .combine)
     }
 
     /// "47.4419° N, 122.1430° W · 50 ft" for the Save Spot sheet.
@@ -919,9 +1054,10 @@ struct RootScreen: View {
                                 Image(systemName: "xmark")
                                     .font(.system(size: 13, weight: .semibold))
                                     .foregroundStyle(TopoStyle.inkColor.opacity(0.5))
-                                    .contentShape(Rectangle().inset(by: -12))
+                                    .contentShape(Rectangle().inset(by: -16))
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("Close")
                         }
                         .padding(.horizontal, 20)
                         .padding(.bottom, 12)
@@ -1340,6 +1476,7 @@ struct RootScreen: View {
                     .contentShape(Rectangle().inset(by: -14))
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(showActionMenu ? "Close menu" : "Menu")
 
             if showActionMenu {
                 // Scrollable + height-capped so landscape's short axis can't push
@@ -1441,7 +1578,7 @@ struct RootScreen: View {
                     }
                     menuDivider
 
-                    // How-to-use guide: a centered modal card (content TBD).
+                    // How-to-use guide: a centered modal card.
                     controlButton("Info", systemName: "info.circle", prominence: .secondary) {
                         activeSheet = nil
                         showInfo = true
@@ -1615,9 +1752,11 @@ struct RootScreen: View {
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(TopoStyle.inkColor.opacity(0.5))
                         .frame(width: 32, height: 32)
-                        .contentShape(Rectangle())
+                        // 44 pt target around the same 32 pt glyph box.
+                        .contentShape(Rectangle().inset(by: -6))
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Close")
                 .padding(2)
             }
         }
@@ -1661,6 +1800,7 @@ struct RootScreen: View {
                 // feature's card when standing ON one, else the plain
                 // location card (coordinates + Save Spot).
                 .onTapGesture { showLocationInfo(viewpoint) }
+                .accessibilityAddTraits(.isButton)
             }
         case .locating:
             statusCard(spacing: 6) {
@@ -1733,9 +1873,10 @@ struct RootScreen: View {
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(TopoStyle.inkColor.opacity(0.5))
                         .frame(width: 30, height: 30)
-                        .contentShape(Rectangle())
+                        .contentShape(Rectangle().inset(by: -7))
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Cancel move")
                 .padding(1)
             }
         }

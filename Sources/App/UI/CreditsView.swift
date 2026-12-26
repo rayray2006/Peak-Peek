@@ -24,7 +24,7 @@ struct DataCreditsContent: View {
                 .foregroundStyle(TopoStyle.inkColor.opacity(0.45))
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.trailing, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func creditRow(_ title: String, _ body: String) -> some View {

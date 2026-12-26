@@ -87,12 +87,15 @@ struct Peak: Identifiable, Codable, Hashable, Sendable {
     nonisolated static func dedupedKeepingFirst(_ peaks: [Peak]) -> [Peak] {
         var merged: [Peak] = []
         var ids = Set<String>()
-        var buckets: [String: [Peak]] = [:]
+        var buckets: [Int64: [Peak]] = [:]
 
-        func bucketKey(_ peak: Peak) -> String {
+        // Same ~550 m cell as before, packed into an integer (the form the
+        // shadow filter below already uses) instead of a formatted String
+        // built — and hashed — once per peak.
+        func bucketKey(_ peak: Peak) -> Int64 {
             let lat = Int((peak.latitude * 200).rounded())
             let lon = Int((peak.longitude * 200).rounded())
-            return "\(lat):\(lon)"
+            return Int64(lat) &* 1_000_000 &+ Int64(lon)
         }
 
         for peak in withoutGeoNamesShadows(peaks) {
@@ -195,6 +198,26 @@ struct Peak: Identifiable, Codable, Hashable, Sendable {
         // U+0370 (Greek onward) is Latin, punctuation, digits or combining
         // diacritics; none of those need (or survive) transliteration.
         guard s.unicodeScalars.contains(where: { $0.value >= 0x0370 }) else { return nil }
+        // A pure function of the name, and ICU transliteration is slow
+        // (~30 µs a name): where the names are non-Latin — Japan, Russia,
+        // Nepal — every search keystroke and label rebuild paid a quarter
+        // second for the same few thousand answers. "" records "no result".
+        let key = s as NSString
+        if let known = latinizedCache.object(forKey: key) {
+            return known.length == 0 ? nil : known as String
+        }
+        let result = transliterated(s)
+        latinizedCache.setObject((result ?? "") as NSString, forKey: key)
+        return result
+    }
+
+    private static let latinizedCache: NSCache<NSString, NSString> = {
+        let cache = NSCache<NSString, NSString>()
+        cache.countLimit = 50_000
+        return cache
+    }()
+
+    private static func transliterated(_ s: String) -> String? {
         guard var latin = s.applyingTransform(
                   StringTransform("Any-Latin; Latin-ASCII"), reverse: false)?
                   .trimmingCharacters(in: .whitespacesAndNewlines),

@@ -306,10 +306,11 @@ final class TerrainRenderer {
             guard cb.status == .completed else { return nil }
             if paced, i + 1 < bands { Thread.sleep(forTimeInterval: 0.014) }
         }
-        var depth = [Float](repeating: 0, count: w * h)
-        depth.withUnsafeMutableBytes { ptr in
-            tex.getBytes(ptr.baseAddress!, bytesPerRow: w * 4,
+        // Filled by the readback itself — no zero-fill of the 40–90 MB first.
+        let depth = [Float](unsafeUninitializedCapacity: w * h) { buffer, initialized in
+            tex.getBytes(buffer.baseAddress!, bytesPerRow: w * 4,
                          from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+            initialized = w * h
         }
         return (w, h, depth)
     }

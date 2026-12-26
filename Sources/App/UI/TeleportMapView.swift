@@ -113,9 +113,7 @@ struct TeleportMapView: View {
         ForEach(climbedPeaks) { peak in
             savedPeakAnnotation(peak, kind: .climbed)
         }
-        ForEach(bookmarkedPeaks.filter { peak in
-            !climbedPeaks.contains(where: { $0.id == peak.id })
-        }) { peak in
+        ForEach(bookmarkedPeaks.filter { !lists.climbedIDs.contains($0.id) }) { peak in
             savedPeakAnnotation(peak, kind: .wantToClimb)
         }
         if let pin {
@@ -180,6 +178,8 @@ struct TeleportMapView: View {
                 TextField("Name this spot", text: $pinName)
                     .font(PPFont.ui(15))
                     .autocorrectionDisabled()
+                    .submitLabel(.done)
+                    .onSubmit { savePin(pin) }
                     .padding(.horizontal, 14)
                     .frame(height: 44)
                     .background(
@@ -211,7 +211,7 @@ struct TeleportMapView: View {
                     .foregroundStyle(TopoStyle.inkColor.opacity(0.55))
                 HStack(spacing: 8) {
                     pinAction("Save", systemImage: "bookmark") { namingPin = true }
-                    pinAction(resolving ? "Naming location..." : "View",
+                    pinAction(resolving ? "Naming location…" : "View",
                               systemImage: "figure.stand") { go(to: pin) }
                         .disabled(resolving)
                 }
@@ -235,9 +235,10 @@ struct TeleportMapView: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(TopoStyle.inkColor.opacity(0.5))
                     .frame(width: 32, height: 32)
-                    .contentShape(Rectangle())
+                    .contentShape(Rectangle().inset(by: -6))
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Close")
             .padding(2)
         }
     }
@@ -328,7 +329,7 @@ struct TeleportMapView: View {
 
     /// Resolve a friendly name for the pin (best effort, ~a second), then teleport.
     /// The name NEVER gates the move: offline, reverseGeocodeLocation can hang for
-    /// minutes, which left "Naming location..." spinning forever — so the lookup
+    /// minutes, which left "Naming location…" spinning forever — so the lookup
     /// races a short deadline and loses gracefully to the coordinate string.
     private func go(to coordinate: CLLocationCoordinate2D) {
         resolving = true
@@ -431,6 +432,7 @@ struct MiniMapView: View {
         }
         .contentShape(RoundedRectangle(cornerRadius: 18))
         .onTapGesture(perform: onTap)
+        .accessibilityAddTraits(.isButton)
         // Follow the eye only when it actually moves (not on every parent re-render).
         .onChange(of: viewpoint.latitude) { position = .region(Self.region(for: viewpoint)) }
         .onChange(of: viewpoint.longitude) { position = .region(Self.region(for: viewpoint)) }

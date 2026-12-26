@@ -86,8 +86,14 @@ enum DEMFetcher {
     /// the OS won't evict it; overwritten whenever a new region is fetched.
     static let lastRegionDir: URL = {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        let dir = base.appendingPathComponent("last-region", isDirectory: true)
+        var dir = base.appendingPathComponent("last-region", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        // A pure cache — any fetch rebuilds it — so its 100–150 MB stays out
+        // of the user's iCloud/computer backups (the place it lives is
+        // backed up by default).
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? dir.setResourceValues(values)
         return dir
     }()
 
@@ -152,14 +158,36 @@ enum DEMFetcher {
     /// it. No-op for clean tiles — which is every tile saved after the filters
     /// shipped.
     static func loadLastRegion() -> (near: DEMTile, far: DEMTile?)? {
-        guard let saved = readLastRegion(in: lastRegionDir) else { return nil }
-        return (sanitized(saved.near), saved.far.map(sanitized))
+        readLastRegion(in: lastRegionDir, heal: healSnapshotGrid)
+    }
+
+    /// Whether a committed snapshot exists whose tiers both cover (lat, lon)
+    /// with `marginMeters` to spare — answered from the two files' 40-byte
+    /// headers. The gate in front of `loadLastRegion`: a move to another
+    /// region used to read and re-sanitize the whole ~100–150 MB snapshot
+    /// just to find it doesn't reach, before the real fetch could start.
+    static func lastRegionCovers(lat: Double, lon: Double, marginMeters: Double) -> Bool {
+        lastRegionCovers(in: lastRegionDir, lat: lat, lon: lon, marginMeters: marginMeters)
+    }
+
+    static func lastRegionCovers(in dir: URL, lat: Double, lon: Double,
+                                 marginMeters: Double) -> Bool {
+        let fm = FileManager.default
+        let nearPath = dir.appendingPathComponent("near.dembin").path
+        guard fm.fileExists(atPath: dir.appendingPathComponent(snapshotCommitMarkerName).path),
+              let near = try? DEMTile.loadCachedExtent(binPath: nearPath),
+              near.contains(lat: lat, lon: lon, marginMeters: marginMeters) else { return false }
+        let farPath = dir.appendingPathComponent("far.dembin").path
+        guard fm.fileExists(atPath: farPath) else { return true }
+        guard let far = try? DEMTile.loadCachedExtent(binPath: farPath) else { return false }
+        return far.contains(lat: lat, lon: lon, marginMeters: marginMeters)
     }
 
     /// Reads a committed snapshot pair from `dir`, or nil: nothing saved, an
     /// uncommitted/interrupted save, or a pre-v2 snapshot (see
     /// `snapshotCommitMarkerName`) — all of which take the fetch path.
-    static func readLastRegion(in dir: URL) -> (near: DEMTile, far: DEMTile?)? {
+    static func readLastRegion(in dir: URL,
+                               heal: DEMTile.GridHealer? = nil) -> (near: DEMTile, far: DEMTile?)? {
         let nearPath = dir.appendingPathComponent("near.dembin").path
         guard FileManager.default.fileExists(atPath: nearPath) else { return nil }
         guard FileManager.default.fileExists(
@@ -167,12 +195,12 @@ enum DEMFetcher {
             NSLog("DEM snapshot not committed (interrupted save or pre-v2) — refetching")
             return nil
         }
-        guard let near = try? DEMTile.loadCached(binPath: nearPath) else { return nil }
+        guard let near = try? DEMTile.loadCached(binPath: nearPath, heal: heal) else { return nil }
         let farPath = dir.appendingPathComponent("far.dembin").path
         let far: DEMTile?
         if FileManager.default.fileExists(atPath: farPath) {
             // Committed but unreadable: don't silently drop the far tier.
-            guard let f = try? DEMTile.loadCached(binPath: farPath) else { return nil }
+            guard let f = try? DEMTile.loadCached(binPath: farPath, heal: heal) else { return nil }
             far = f
         } else {
             far = nil
@@ -180,21 +208,19 @@ enum DEMFetcher {
         return (near, far)
     }
 
-    /// `sanitize` applied to an already-stitched tile (the last-region fast path).
-    /// Returns the tile unchanged when nothing was fixed; else rebuilds it so
-    /// `maxElevation` — the raymarcher's curvature-envelope bound — drops back to
-    /// the real terrain max instead of a 32767 m artifact.
-    private static func sanitized(_ tile: DEMTile) -> DEMTile {
-        var e = tile.elevations
-        let healed = sanitize(&e, ncols: tile.ncols, nrows: tile.nrows,
-                              cellMeters: tile.cellsize * 111_320.0)
-        guard healed.voided > 0 || healed.spikes > 0 else { return tile }
+    /// `sanitize` applied to an already-stitched grid (the last-region fast
+    /// path), as the loader's in-place repair hook: the grid is healed before
+    /// the tile is built, so `maxElevation` — the raymarcher's
+    /// curvature-envelope bound — comes out as the real terrain max instead of
+    /// a 32767 m artifact, and no second copy of the grid is ever made. (It
+    /// used to run on the finished tile, whose own reference forced a full
+    /// copy-on-write of every snapshot, healed or not.)
+    private static func healSnapshotGrid(_ e: inout [Float], ncols: Int, nrows: Int,
+                                         cellsize: Double) {
+        let healed = sanitize(&e, ncols: ncols, nrows: nrows, cellMeters: cellsize * 111_320.0)
+        guard healed.voided > 0 || healed.spikes > 0 else { return }
         NSLog("DEM sanitize: healed cached region (%d impossible, %d spikes)",
               healed.voided, healed.spikes)
-        return DEMTile(ncols: tile.ncols, nrows: tile.nrows,
-                       xllcorner: tile.xllcorner, yllcorner: tile.yllcorner,
-                       cellsize: tile.cellsize, nodata: tile.nodata,
-                       elevations: e, maxElevation: e.max() ?? 0)
     }
 
     private static func boxKey(lat: Double, lon: Double, radiusMeters: Double) -> String {
@@ -448,7 +474,7 @@ enum DEMFetcher {
             NSLog("DEM sanitize: voided %d impossible posts, despiked %d artifact posts",
                   healed.voided, healed.spikes)
         }
-        let maxElev = elevations.max() ?? 0
+        let maxElev = DEMTile.maxElevation(of: elevations)
         let tile = DEMTile(
             ncols: ncols, nrows: nrows,
             xllcorner: (Double(colMin) - 0.5 * Double(stride)) * arcsec,
@@ -899,6 +925,21 @@ enum DEMFetcher {
         return Date().timeIntervalSince(since) < 12
     }
 
+    /// Degree tiles the server answered 404 for this session. Copernicus has
+    /// no ocean cells at all, so every load of a high-latitude coast (Iceland,
+    /// Norway, Alaska) asked again for each one — a round trip per cell on
+    /// every move, and offline a guaranteed "incomplete" scene.
+    private static let oceanTilesLock = NSLock()
+    private static var oceanTiles: Set<String> = []
+    private static func rememberOceanTile(_ name: String) {
+        oceanTilesLock.lock(); defer { oceanTilesLock.unlock() }
+        oceanTiles.insert(name)
+    }
+    private static func isKnownOceanTile(_ name: String) -> Bool {
+        oceanTilesLock.lock(); defer { oceanTilesLock.unlock() }
+        return oceanTiles.contains(name)
+    }
+
     private static func attemptTileDownload(tLat: Int, tLon: Int, priority: Double,
                                             onProgress: (@Sendable (Double) -> Void)?)
         async -> Attempt {
@@ -932,7 +973,10 @@ enum DEMFetcher {
             return isWorthRetrying(code) ? .retryable : .settled(.failed)
         }
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        if code == 404 { return .settled(.ocean) }  // genuinely no land tile here
+        if code == 404 {                             // genuinely no land tile here
+            rememberOceanTile(name)
+            return .settled(.ocean)
+        }
         guard code == 200, !data.isEmpty else {
             NSLog("DEM tile %@ HTTP %d", name, code)
             // 5xx / throttling passes; any other status won't change on a retry.
@@ -971,9 +1015,14 @@ enum DEMFetcher {
             return !needsCopernicus || CopernicusDEM.isConverted(d) ? d : nil
         }
         // Downloaded offline regions first (persistent), then the runtime cache.
-        let regionData = try? Data(contentsOf: regionURL)
+        // Mapped, not read: a stitch holds every covering tile's gz until it
+        // ends (18 tiles ≈ 200 MB at the far tier). Mapped, those pages are
+        // file-backed and reclaimable instead of dirty heap at the app's
+        // memory peak. Safe against the writers here: every one replaces by
+        // rename or unlinks, never truncates in place.
+        let regionData = try? Data(contentsOf: regionURL, options: .mappedIfSafe)
         if let d = fresh(regionData) { return .data(d) }
-        let cacheData = try? Data(contentsOf: cacheURL)
+        let cacheData = try? Data(contentsOf: cacheURL, options: .mappedIfSafe)
         if let d = fresh(cacheData) { return .data(d) }
         if let cacheData, !isIntactTileGZ(cacheData) {
             NSLog("DEM tile %@ cache file damaged (%d bytes) — refetching", name, cacheData.count)
@@ -982,11 +1031,13 @@ enum DEMFetcher {
         // Kept only as the offline fallback below — coarse beats a void.
         // Only an INTACT coarse tile qualifies; a damaged one is no fallback.
         let staleData = [regionData, cacheData].compactMap { $0 }.first(where: isIntactTileGZ)
+        // Nothing on disk and the server already said there is no such tile.
+        if staleData == nil, isKnownOceanTile(name) { return .ocean }
 
         return await inflight.load(for: name) {
             // Re-check inside the deduped task: a racing caller may have finished
             // (and written the cache) between our miss above and getting here.
-            if let cached = fresh(try? Data(contentsOf: cacheURL)) { return .data(cached) }
+            if let cached = fresh(try? Data(contentsOf: cacheURL, options: .mappedIfSafe)) { return .data(cached) }
             let load = await downloadTile(tLat: tLat, tLon: tLon, priority: priority,
                                           onProgress: onProgress)
             switch load {
@@ -1105,15 +1156,23 @@ enum DEMFetcher {
         if let existing = fresh(try? Data(contentsOf: dest, options: .alwaysMapped)) {
             return existing.count                         // already downloaded
         }
-        if let data = fresh(try? Data(contentsOf: hgtCacheDir.appendingPathComponent("\(name).hgt.gz"))) {
-            try? data.write(to: dest, options: .atomic); return data.count  // promote from runtime cache
+        // A write that fails (full disk) is a tile that is NOT offline-ready:
+        // reporting its size anyway listed the region as downloaded.
+        func store(_ data: Data) -> Int? {
+            do { try data.write(to: dest, options: .atomic); return data.count } catch {
+                NSLog("DEM tile %@ could not be saved for offline use: %@", name, "\(error)")
+                return nil
+            }
+        }
+        if let data = fresh(try? Data(contentsOf: hgtCacheDir.appendingPathComponent("\(name).hgt.gz"),
+                                      options: .mappedIfSafe)) {
+            return store(data)                            // promote from runtime cache
         }
         switch await downloadTile(tLat: tLat, tLon: tLon, priority: backgroundPriority) {
         case .ocean: return 0                             // ocean tile — nothing to store
         case .failed, .decoded, .stale: return nil
         case .data(let data):
-            try? data.write(to: dest, options: .atomic)
-            return data.count
+            return store(data)
         }
     }
 
@@ -1164,15 +1223,20 @@ enum DEMFetcher {
         if flags & 0x02 != 0 { offset += 2 }   // FHCRC
         guard data.count > offset + 8 else { return nil }
         let isize = data.suffix(4).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }.littleEndian
-        let deflate = data.subdata(in: offset..<(data.count - 8))
+        // Decoded straight out of `data` into the buffer the result then
+        // OWNS: the old version copied the 10–16 MB payload out first and the
+        // 26 MB result again afterwards, per tile, at the load's memory peak.
+        let payloadCount = data.count - 8 - offset
         let capacity = Int(isize) + 64
-        let destination = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity)
-        defer { destination.deallocate() }
-        let written = deflate.withUnsafeBytes { (source: UnsafeRawBufferPointer) -> Int in
-            guard let base = source.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-            return compression_decode_buffer(destination, capacity, base, deflate.count, nil, COMPRESSION_ZLIB)
+        guard let destination = malloc(capacity) else { return nil }
+        let written = data.withUnsafeBytes { (source: UnsafeRawBufferPointer) -> Int in
+            guard let base = source.baseAddress else { return 0 }
+            return compression_decode_buffer(
+                destination.assumingMemoryBound(to: UInt8.self), capacity,
+                base.advanced(by: offset).assumingMemoryBound(to: UInt8.self), payloadCount,
+                nil, COMPRESSION_ZLIB)
         }
-        guard written > 0 else { return nil }
-        return Data(bytes: destination, count: written)
+        guard written > 0 else { free(destination); return nil }
+        return Data(bytesNoCopy: destination, count: written, deallocator: .free)
     }
 }

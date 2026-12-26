@@ -84,8 +84,14 @@ final class RegionStore: ObservableObject {
     }()
 
     init() {
-        load()
-        sweepOrphanedTiles()
+        // The sweep trusts the manifest to name every tile worth keeping. A
+        // manifest that is there but won't read must not be taken for "no
+        // regions" — that deleted every downloaded tile on the device.
+        if load() {
+            sweepOrphanedTiles()
+        } else {
+            NSLog("RegionStore: manifest unreadable — keeping stored tiles, skipping the orphan sweep")
+        }
         refreshTotalSize()
     }
 
@@ -278,9 +284,12 @@ final class RegionStore: ObservableObject {
 
     // MARK: - Persistence
 
-    private func load() {
+    /// False only when a manifest file EXISTS but can't be read or decoded
+    /// (no manifest at all is the normal fresh-install state).
+    private func load() -> Bool {
+        guard FileManager.default.fileExists(atPath: manifestURL.path) else { return true }
         guard let data = try? Data(contentsOf: manifestURL),
-              let decoded = try? JSONDecoder().decode([DownloadedRegion].self, from: data) else { return }
+              let decoded = try? JSONDecoder().decode([DownloadedRegion].self, from: data) else { return false }
         // Backfill boxes for pre-box manifests: the extent of the region's
         // tiles is the best record of what was downloaded.
         regions = decoded.map { r in
@@ -294,6 +303,7 @@ final class RegionStore: ObservableObject {
             }
             return r
         }
+        return true
     }
 
     private func save() {
@@ -301,7 +311,9 @@ final class RegionStore: ObservableObject {
         // forgets them, so delete's refcount never frees them) — surface it.
         do {
             let data = try JSONEncoder().encode(regions)
-            try data.write(to: manifestURL)
+            // Atomic: a kill mid-write must leave the old list, not a
+            // truncated one (see the sweep guard in init).
+            try data.write(to: manifestURL, options: .atomic)
         } catch {
             NSLog("RegionStore: manifest save failed: \(error)")
             statusText = "Couldn't save the region list."

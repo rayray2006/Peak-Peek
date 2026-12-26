@@ -501,8 +501,12 @@ final class SkyArcOverlayView: UIView {
             namedScreen.append((o.name, p, o.magnitude))
         }
         if let name = selectedSkyName, let hit = namedScreen.first(where: { $0.name == name }) {
-            skyTagLayer.string = name
-            skyTagLayer.bounds.size.width = max(40, CGFloat(name.count) * 7 + 18)
+            // Set once per selection (selectedSkyName's didSet clears it),
+            // not every frame the tag is up.
+            if (skyTagLayer.string as? String) != name {
+                skyTagLayer.string = name
+                skyTagLayer.bounds.size.width = max(40, CGFloat(name.count) * 7 + 18)
+            }
             skyTagLayer.position = CGPoint(x: hit.point.x + gUpX * 20, y: hit.point.y + gUpY * 20)
             skyTagLayer.transform = rollT
             skyTagLayer.isHidden = false

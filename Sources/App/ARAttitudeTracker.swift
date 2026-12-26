@@ -109,6 +109,9 @@ final class ARAttitudeTracker: NSObject, ARSessionDelegate {
         let config = ARWorldTrackingConfiguration()
         config.worldAlignment = .gravity          // yaw anchored by US, not the compass
         config.planeDetection = []
+        // Nothing reads the per-frame light estimate (the camera's own
+        // exposure is unaffected by this) — don't have ARKit compute it.
+        config.isLightEstimationEnabled = false
         // Blown-out skies at sunrise/sunset: ARKit's default video format is
         // SDR — auto-exposure holds for the (dark) terrain and the bright
         // background clips hard. Prefer an HDR-capable format (nearest in

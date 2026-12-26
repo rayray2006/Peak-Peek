@@ -75,6 +75,9 @@ struct PeakDirectoryView: View {
         }
     }
     @State private var searchTask: Task<Void, Never>?
+    /// A whole-world search is in flight for the current query: "No matches"
+    /// waits for it, instead of flashing up and then being replaced by hits.
+    @State private var globalPending = false
     @State private var indexTask: Task<Void, Never>?
     @State private var rowsTask: Task<Void, Never>?
     @FocusState private var searchFocused: Bool
@@ -199,9 +202,10 @@ struct PeakDirectoryView: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(TopoStyle.inkColor.opacity(0.5))
-                    .contentShape(Rectangle().inset(by: -12))
+                    .contentShape(Rectangle().inset(by: -16))
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Close")
         }
         .padding(.horizontal, 20)
         .padding(.bottom, 12)
@@ -218,16 +222,18 @@ struct PeakDirectoryView: View {
             // (No "Searching…" spinner: the local-index searches resolve in
             // milliseconds, so the spinner only ever FLASHED before this block
             // replaced it — reading as flicker, not progress.)
-            VStack(spacing: 5) {
-                Text("No matches")
-                    .font(PPFont.ui(15, .semibold))
-                    .foregroundStyle(TopoStyle.inkColor)
+            if !globalPending {
+                VStack(spacing: 5) {
+                    Text("No matches")
+                        .font(PPFont.ui(15, .semibold))
+                        .foregroundStyle(TopoStyle.inkColor)
+                }
+                .padding(.top, 2)
+                .padding(.bottom, 20)
+                .padding(.horizontal, 20)
+                .frame(maxWidth: .infinity)
+                .multilineTextAlignment(.center)
             }
-            .padding(.top, 2)
-            .padding(.bottom, 20)
-            .padding(.horizontal, 20)
-            .frame(maxWidth: .infinity)
-            .multilineTextAlignment(.center)
         } else {
             ScrollView {
                 LazyVStack(spacing: 0) {
@@ -303,8 +309,10 @@ struct PeakDirectoryView: View {
                 Button { query = "" } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(TopoStyle.inkColor.opacity(0.35))
+                        .contentShape(Rectangle().inset(by: -12))
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
             }
             sortMenu
         }
@@ -343,6 +351,7 @@ struct PeakDirectoryView: View {
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
+        .accessibilityLabel("Sort by \(sort.rawValue)")
     }
 
     // MARK: - Rows
@@ -498,7 +507,11 @@ struct PeakDirectoryView: View {
     private func searchGlobal() {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         searchTask?.cancel()
-        guard needle.count >= 2 else { globalIndex = []; globalWaterIDs = []; return }
+        guard needle.count >= 2 else {
+            globalIndex = []; globalWaterIDs = []; globalPending = false
+            return
+        }
+        globalPending = true
         searchTask = Task {
             try? await Task.sleep(for: .milliseconds(150))       // debounce typing
             guard !Task.isCancelled else { return }
@@ -509,6 +522,7 @@ struct PeakDirectoryView: View {
             guard !Task.isCancelled else { return }
             globalIndex = peakHits + lakeHits
             globalWaterIDs = Set(lakeHits.map(\.id))
+            globalPending = false
             recomputeRows()
         }
     }

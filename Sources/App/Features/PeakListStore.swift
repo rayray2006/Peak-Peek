@@ -57,6 +57,10 @@ final class PeakListStore: ObservableObject {
     private func recomputeIDSets() {
         climbedIDs = Set(saved.values.compactMap { $0.climbedAt != nil ? $0.id : nil })
         bookmarkedIDs = Set(saved.values.compactMap { $0.wantToClimbAt != nil ? $0.id : nil })
+        // Sorted by id: `saved.values` has no stable order, and the render path
+        // diffs this by id every frame — an unsorted array churned rebuilds.
+        savedSpots = saved.values.map(\.peak).filter { $0.id.hasPrefix("loc_") }
+            .sorted { $0.id < $1.id }
     }
 
     private let defaults: UserDefaults
@@ -122,12 +126,10 @@ final class PeakListStore: ObservableObject {
     /// the Save Spot flow (see RootScreen.saveCurrentLocation). Surfaced as their
     /// own yellow look-around dots, so they show wherever you stand near them.
     /// Deduped across both lists (a spot can be both Been and Saved).
-    var savedSpots: [Peak] {
-        // Sorted by id: `saved.values` has no stable order, and the render path
-        // diffs this by id every frame — an unsorted array churned rebuilds.
-        saved.values.map(\.peak).filter { $0.id.hasPrefix("loc_") }
-            .sorted { $0.id < $1.id }
-    }
+    /// Memoized with the ID sets: RootScreen reads it on every body pass
+    /// (every scrub tick and progress publish), and it only changes when the
+    /// lists do.
+    private(set) var savedSpots: [Peak] = []
 
     func peaks(in kind: PeakListKind) -> [SavedPeak] {
         saved.values

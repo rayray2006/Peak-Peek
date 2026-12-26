@@ -66,9 +66,11 @@ struct PeakInfoPanel: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(TopoStyle.inkColor.opacity(0.5))
                     .frame(width: 32, height: 32)
-                    .contentShape(Rectangle())
+                    // 44 pt target around the same 32 pt glyph box.
+                    .contentShape(Rectangle().inset(by: -6))
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Close")
             .padding(2)
         }
     }
@@ -123,7 +125,6 @@ struct PeakInfoPanel: View {
         .accessibilityAddTraits(active ? .isSelected : [])
     }
 
-    /// "Jul 12" this year, "Jul 2025" otherwise — enough to place the memory.
     /// "6,259 ft · 4.2 mi · SE 141°" — elevation, distance, bearing in one
     /// mono line, exactly as the template lays it out.
     private var statsLine: String {

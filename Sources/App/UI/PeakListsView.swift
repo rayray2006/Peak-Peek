@@ -37,7 +37,9 @@ struct PeakListsView: View {
                 sortMenu
             }
             .padding(.horizontal, 20)
-            if rows.isEmpty {
+            // The store's own count — `rows` maps and sorts the whole list,
+            // and rowsList builds it again.
+            if store.count(in: selection) == 0 {
                 emptyState
             } else {
                 rowsList
@@ -93,6 +95,7 @@ struct PeakListsView: View {
                         .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(active ? .isSelected : [])
             }
         }
         .padding(3)

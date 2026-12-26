@@ -13,7 +13,6 @@ struct TimeControlsView: View {
     @ObservedObject var model: PanoramaViewModel
     /// Landscape: identical content in a narrower, height-capped scroll.
     var compact = false
-    @Environment(\.dismiss) private var dismiss
     /// Observed only so the clock (and rise/set times) re-render the instant the
     /// menu's 12/24h toggle flips; the formatter reads the value via ClockText.
     @AppStorage(ClockText.overrideKey) private var clockOverride = ""
@@ -45,10 +44,18 @@ struct TimeControlsView: View {
         c.timeZone = model.displayTimeZone
         return c
     }
+    /// What the shared time formatter is currently configured for. Body reads
+    /// `timeFormatter` five times per scrub tick; re-pointing it each time
+    /// threw away the formatter's own cached pattern for nothing.
+    private static var timeFormatterKey: String?
     private var timeFormatter: DateFormatter {
         let f = Self.sharedTimeFormatter
-        f.timeZone = model.displayTimeZone
-        ClockText.applyTimeStyle(to: f)   // 12/24h per the menu override or locale
+        let key = model.displayTimeZone.identifier + "|" + clockOverride
+        if Self.timeFormatterKey != key {
+            Self.timeFormatterKey = key
+            f.timeZone = model.displayTimeZone
+            ClockText.applyTimeStyle(to: f)   // 12/24h per the menu override or locale
+        }
         return f
     }
     private var dateFormatter: DateFormatter {
@@ -224,9 +231,10 @@ struct TimeControlsView: View {
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(TopoStyle.inkColor.opacity(0.55))
                 .frame(width: 26, height: 22)
-                .contentShape(Rectangle())
+                .contentShape(Rectangle().inset(by: -9))
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(months < 0 ? "Previous month" : "Next month")
     }
 
     /// Same month + time of day, new day number.
@@ -286,7 +294,8 @@ struct TimeControlsView: View {
                     .offset(x: frac * max(0, w - 16))
             }
             .frame(maxHeight: .infinity, alignment: .center)
-            .contentShape(Rectangle())
+            // The line is 24 pt tall; the grab area around it is 44.
+            .contentShape(Rectangle().inset(by: -10))
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { g in
@@ -296,20 +305,39 @@ struct TimeControlsView: View {
                         // 86,400 s = next-day midnight, and every drag tick
                         // held there then advanced another day.
                         let seconds = min(86_340, (f * 86_399 / 60).rounded() * 60)
-                        secondsBinding.wrappedValue = Double(seconds)
+                        // Touch events arrive far faster than the minute
+                        // changes: publish only a NEW minute (each publish
+                        // re-renders the whole screen and re-lights the scene).
+                        let target = date(onSameDayAs: model.displayDate,
+                                          secondsIntoDay: Double(seconds))
+                        if target != model.displayDate || !model.usesSimulatedTime {
+                            model.setDisplayDate(target)
+                        }
                     }
             )
         }
         .frame(height: 24)
+        .accessibilityElement()
+        .accessibilityLabel("Time of day")
+        .accessibilityValue(timeFormatter.string(from: model.displayDate))
+        .accessibilityAdjustableAction { direction in
+            let now = secondsBinding.wrappedValue
+            switch direction {
+            case .increment: secondsBinding.wrappedValue = min(86_340, now + 900)
+            case .decrement: secondsBinding.wrappedValue = max(0, now - 900)
+            @unknown default: break
+            }
+        }
     }
 
     private var tickLabels: some View {
         HStack {
-            Text("12 AM")
+            // Follow the same 12/24 h choice as the readout above them.
+            Text(ClockText.uses24Hour ? "00:00" : "12 AM")
             Spacer()
-            Text("Noon")
+            Text(ClockText.uses24Hour ? "12:00" : "Noon")
             Spacer()
-            Text("11 PM")
+            Text(ClockText.uses24Hour ? "23:59" : "11 PM")
         }
         .font(PPFont.mono(10))
         .foregroundStyle(TopoStyle.inkColor.opacity(0.4))

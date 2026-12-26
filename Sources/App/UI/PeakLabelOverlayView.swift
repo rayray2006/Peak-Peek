@@ -129,14 +129,25 @@ final class PeakLabelOverlayView: UIView {
         /// emphasized, tint). Re-baking happens only on a mismatch, never
         /// per frame.
         var styleKey = -1
+        /// Whether any of this node's layers may be showing. project() runs
+        /// every frame over a pool of thousands, nearly all of it off screen:
+        /// this lets it skip the three layer writes for a node already hidden.
+        var isShowing = true
+        /// The projection pass that last drew this node (see `frameStamp`).
+        var shownStamp = 0
 
         func setHidden(_ hidden: Bool) {
+            if hidden && !isShowing { return }
+            isShowing = !hidden
             leader.isHidden = hidden
             dot.isHidden = hidden
             capsule.isHidden = hidden
         }
     }
     private var pool: [Node] = []
+    /// Bumped once per project() pass; a node whose stamp matches was drawn
+    /// in it (replaces a per-frame Set of shown indices).
+    private var frameStamp = 0
 
     /// Template label anatomy: Space Grotesk name over a mono elevation, both
     /// floating bare (no pill) above a 1 px leader and a white-ringed ink dot.
@@ -383,6 +394,9 @@ final class PeakLabelOverlayView: UIView {
         n.dot.fillColor = inkResolved.cgColor
         // Quiet dot: no ring until the peak is selected (see project()).
         n.dot.lineWidth = 0
+        // The selection halo's shape is constant; project() only fades it.
+        n.dot.shadowRadius = 4
+        n.dot.shadowOffset = .zero
         n.dot.path = UIBezierPath(ovalIn: CGRect(x: -Self.dotRadius, y: -Self.dotRadius,
                                                  width: Self.dotRadius * 2, height: Self.dotRadius * 2)).cgPath
         // The label is a small paper pill above the leader — guaranteed
@@ -469,6 +483,8 @@ final class PeakLabelOverlayView: UIView {
     /// lower-priority neighbour that was already showing — dots visibly
     /// vanished while zooming IN.
     private var dotClearance: [Float] = []
+    /// The contest's priority order, rebuilt with `dotClearance` (same key).
+    private var contestOrder: [Int] = []
     /// Cache key for `dotClearance` (recomputed when the contest's membership
     /// changes — never on zoom alone).
     private var clearanceKey: (gen: Int, configured: Int, density: Int, saved: Int) = (-1, -1, -1, -1)
@@ -504,28 +520,30 @@ final class PeakLabelOverlayView: UIView {
             return d > .pi ? 2 * .pi - d : d
         }
 
-        // Only anchors with configured pool nodes contest (the chunked build
-        // streams them in over a few frames; `configured` in the cache key
-        // grows the set with them).
-        var order = (0..<configuredCount).filter { i in
-            guard density == .saved else { return true }
-            let id = anchors[i].peak.id
-            return climbedIDs.contains(id) || bookmarkedIDs.contains(id)
-        }
-        // Deterministic order (index tie-break), so equal priorities can't
-        // reshuffle the outcome between recomputes.
-        order.sort {
-            let pa = anchors[$0].peak.priority, pb = anchors[$1].peak.priority
-            return pa == pb ? $0 < $1 : pa > pb
-        }
-
-        // Refresh the clearances when the CONTEST changes (new anchors,
-        // density flip, saved-list edits) — never on zoom alone. Chord ≈
+        // Refresh the contest order and the clearances when the CONTEST
+        // changes (new anchors, density flip, saved-list edits) — never on
+        // zoom alone, which is what calls this ~25 times per pinch. Chord ≈
         // angle at these sizes; the azimuth early-out (wider than the 4.6°
         // clearance cap) skips the vector math for almost every pair.
         let key = (poolGeneration, configuredCount, density.rawValue, savedListsStamp)
         if clearanceKey != key || dotClearance.count != anchors.count {
             clearanceKey = key
+            // Only anchors with configured pool nodes contest (the chunked
+            // build streams them in over a few frames; `configured` in the
+            // cache key grows the set with them).
+            var fresh = (0..<configuredCount).filter { i in
+                guard density == .saved else { return true }
+                let id = anchors[i].peak.id
+                return climbedIDs.contains(id) || bookmarkedIDs.contains(id)
+            }
+            // Deterministic order (index tie-break), so equal priorities can't
+            // reshuffle the outcome between recomputes.
+            fresh.sort {
+                let pa = anchors[$0].peak.priority, pb = anchors[$1].peak.priority
+                return pa == pb ? $0 < $1 : pa > pb
+            }
+            contestOrder = fresh
+            let order = fresh
             dotClearance = [Float](repeating: .greatestFiniteMagnitude, count: anchors.count)
             for (oi, i) in order.enumerated() {
                 let az = anchorAz[i], dir = unitDirs[i]
@@ -538,6 +556,7 @@ final class PeakLabelOverlayView: UIView {
                 dotClearance[i] = cmin
             }
         }
+        let order = contestOrder
 
         // Dots: monotone hierarchical culling — show every anchor whose fixed
         // clearance beats the zoom-scaled spacing; the SELECTED peak always
@@ -627,7 +646,10 @@ final class PeakLabelOverlayView: UIView {
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        var shown = Set<Int>()
+        frameStamp &+= 1
+        // Resolve the theme colours once per pass, not three times per dot.
+        let inkCG = inkResolved.cgColor
+        let paperCG = paperResolved.cgColor
         var capsuleShownIDs = Set<String>()
         hitTargets.removeAll(keepingCapacity: true)
         for i in selection.dots {
@@ -642,8 +664,9 @@ final class PeakLabelOverlayView: UIView {
             let point = CGPoint(x: (CGFloat(ndcX) + 1) * 0.5 * W,
                                 y: (1 - CGFloat(ndcY)) * 0.5 * H)
 
-            shown.insert(i)
             let node = pool[i]
+            node.shownStamp = frameStamp
+            node.isShowing = true
             let peak = a.peak
             // Saved mode tints by list membership (climbed wins over bookmark).
             let isClimbed = density == .saved && climbedIDs.contains(peak.id)
@@ -656,18 +679,16 @@ final class PeakLabelOverlayView: UIView {
                 : isClimbed ? Self.climbedFill
                 : isBookmarked ? Self.bookmarkFill
                 : a.isWater ? Self.waterFill
-                : peak.isSaddle ? Self.saddleFill : inkResolved.cgColor
-            node.dot.strokeColor = paperResolved.cgColor
+                : peak.isSaddle ? Self.saddleFill : inkCG
+            node.dot.strokeColor = paperCG
             // The ring is the SELECTION mark — everything else is a bare dot.
             // Pinned-but-unselected labels announce themselves via their open
             // capsule, not the dot.
             node.dot.lineWidth = selected ? 1.5 : 0
             node.dot.transform = selected
                 ? CATransform3DMakeScale(1.4, 1.4, 1) : CATransform3DIdentity
-            node.dot.shadowColor = inkResolved.cgColor
+            node.dot.shadowColor = inkCG
             node.dot.shadowOpacity = selected ? 0.28 : 0
-            node.dot.shadowRadius = 4
-            node.dot.shadowOffset = .zero
             // Two template tiers: the selected (primary) label at 13/semibold
             // full strength, everything else at 12/medium, 75%. The cased
             // (attributed) text re-bakes only when tier/tint/theme changes,
@@ -739,7 +760,7 @@ final class PeakLabelOverlayView: UIView {
                 hitTargets.append((peak, .null, point))   // dot is still tappable
             }
         }
-        for i in pool.indices where !shown.contains(i) { pool[i].setHidden(true) }
+        for n in pool where n.isShowing && n.shownStamp != frameStamp { n.setHidden(true) }
 
         // Search target: show the accent direction marker only when the selected peak
         // ISN'T already drawn as an on-screen capsule above.
@@ -848,7 +869,14 @@ final class PeakLabelOverlayView: UIView {
         targetArrowBG.isHidden = true
     }
 
+    /// What the direction marker's pill currently reads.
+    private var lastTargetString: String?
+
     private func setTargetText(_ string: String) {
+        // Called every frame the marker is up; the text only changes with the
+        // target. Re-setting it re-measured and re-rendered the pill each time.
+        guard string != lastTargetString else { return }
+        lastTargetString = string
         let pillHeight: CGFloat = 27
         let pad: CGFloat = 11
         targetText.string = string

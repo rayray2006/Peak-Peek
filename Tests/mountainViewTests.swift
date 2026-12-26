@@ -1717,6 +1717,120 @@ final class DEMSnapshotCommitTests: XCTestCase {
         let d = try Data(contentsOf: near)
         try d.prefix(d.count - 7).write(to: near)
         XCTAssertNil(DEMFetcher.readLastRegion(in: dir))
+        // The header-only gate must refuse it too, not wave the load through.
+        XCTAssertFalse(DEMFetcher.lastRegionCovers(in: dir, lat: 46.001, lon: -121.999, marginMeters: 0))
+    }
+
+    // MARK: Header-only coverage gate
+
+    /// A 1°×1° tile (3600 one-arc-second posts a side would be 50 MB; the
+    /// gate reads only the header, so a coarse grid describes the same box).
+    private func degreeTile(west: Double, south: Double, n: Int = 16) -> DEMTile {
+        DEMTile(ncols: n, nrows: n, xllcorner: west, yllcorner: south, cellsize: 1.0 / Double(n),
+                nodata: -9999, elevations: [Float](repeating: 10, count: n * n), maxElevation: 10)
+    }
+
+    func testCoverageGateAgreesWithTheLoadedTiles() {
+        let near = degreeTile(west: -122, south: 46)
+        let far = degreeTile(west: -123, south: 45, n: 48)     // 3° box around it
+        DEMFetcher.writeLastRegion(near: near, far: far, in: dir)
+        let loaded = DEMFetcher.readLastRegion(in: dir)!
+        let probes: [(Double, Double)] = [
+            (46.5, -121.5), (46.02, -121.5), (46.5, -121.02), (46.98, -121.5),
+            (47.5, -121.5), (46.5, -120.5), (45.2, -122.8), (40, -100),
+        ]
+        for margin in [0.0, 5_000, 18_000] {
+            for (lat, lon) in probes {
+                let expected = loaded.near.contains(lat: lat, lon: lon, marginMeters: margin)
+                    && (loaded.far?.contains(lat: lat, lon: lon, marginMeters: margin) ?? true)
+                XCTAssertEqual(
+                    DEMFetcher.lastRegionCovers(in: dir, lat: lat, lon: lon, marginMeters: margin),
+                    expected, "(\(lat), \(lon)) margin \(margin)")
+            }
+        }
+    }
+
+    func testCoverageGateWithoutAFarTierOrACommit() throws {
+        DEMFetcher.writeLastRegion(near: degreeTile(west: -122, south: 46), far: nil, in: dir)
+        XCTAssertTrue(DEMFetcher.lastRegionCovers(in: dir, lat: 46.5, lon: -121.5, marginMeters: 5_000))
+        try FileManager.default.removeItem(
+            at: dir.appendingPathComponent(DEMFetcher.snapshotCommitMarkerName))
+        XCTAssertFalse(DEMFetcher.lastRegionCovers(in: dir, lat: 46.5, lon: -121.5, marginMeters: 5_000))
+        // Nothing saved at all.
+        let empty = dir.appendingPathComponent("empty", isDirectory: true)
+        try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
+        XCTAssertFalse(DEMFetcher.lastRegionCovers(in: empty, lat: 46.5, lon: -121.5, marginMeters: 0))
+    }
+
+    // MARK: In-place repair on load
+
+    func testHealHookRepairsTheGridAndTheReportedMaximum() throws {
+        // One saturated post (the "+32767 m spire" corruption) in a flat grid.
+        let n = 32
+        var e = [Float](repeating: 250, count: n * n)
+        e[n * 10 + 12] = 32_767
+        let dirty = DEMTile(ncols: n, nrows: n, xllcorner: -122, yllcorner: 46,
+                            cellsize: 1.0 / 3600, nodata: -9999, elevations: e, maxElevation: 32_767)
+        DEMFetcher.writeLastRegion(near: dirty, far: nil, in: dir)
+
+        // Without a hook the file comes back exactly as written…
+        let raw = try XCTUnwrap(DEMFetcher.readLastRegion(in: dir)?.near)
+        XCTAssertEqual(raw.elevations, e)
+        XCTAssertEqual(raw.maxElevation, 32_767)
+
+        // …and with one, the tile is built from the repaired grid: same posts
+        // as running the repair on a copy, and a maximum that matches them.
+        var expected = e
+        _ = DEMFetcher.sanitize(&expected, ncols: n, nrows: n, cellMeters: 111_320.0 / 3600)
+        let healed = try XCTUnwrap(DEMFetcher.readLastRegion(in: dir, heal: { grid, ncols, nrows, cellsize in
+            _ = DEMFetcher.sanitize(&grid, ncols: ncols, nrows: nrows, cellMeters: cellsize * 111_320.0)
+        })?.near)
+        XCTAssertEqual(healed.elevations, expected)
+        XCTAssertEqual(healed.maxElevation, expected.max())
+        XCTAssertEqual(healed.maxElevation, 250)
+    }
+
+    func testFastMaximumMatchesTheReference() {
+        var rng = SystemRandomNumberGenerator()
+        for count in [1, 2, 7, 64, 1023, 4097] {
+            let values = (0..<count).map { _ in Float.random(in: -500...8900, using: &rng) }
+            XCTAssertEqual(DEMTile.maxElevation(of: values), values.max())
+        }
+        XCTAssertEqual(DEMTile.maxElevation(of: []), 0)
+        XCTAssertEqual(DEMTile.maxElevation(of: [-9999, -9999]), -9999)
+    }
+}
+
+final class PeakNameTransliterationTests: XCTestCase {
+    func testLatinNamesPassThrough() {
+        XCTAssertNil(Peak.latinized("Mount Rainier"))
+        XCTAssertNil(Peak.latinized("Mönch"))
+        XCTAssertNil(Peak.latinized("Kānchenjunga"))
+    }
+
+    /// The memo must hand back exactly what the first (computed) call did —
+    /// including the "nothing to add" answer.
+    func testRepeatedCallsAgree() {
+        for name in ["富士山", "Эльбрус", "कञ्चनजङ्घा", "Όλυμπος", "北岳"] {
+            let first = Peak.latinized(name)
+            XCTAssertNotNil(first, name)
+            XCTAssertEqual(Peak.latinized(name), first, name)
+            XCTAssertEqual(Peak.latinized(name), first, name)
+        }
+        XCTAssertEqual(Peak.latinized("Казбек"), "Kazbek")
+        XCTAssertEqual(Peak(id: "t", name: "Казбек", latitude: 0, longitude: 0,
+                            elevationMeters: 0, prominenceMeters: nil).displayName,
+                       "Казбек (Kazbek)")
+    }
+
+    func testConcurrentCallsAgree() {
+        let names = (0..<200).map { "山\($0)岳" }
+        let reference = names.map { Peak.latinized($0) }
+        DispatchQueue.concurrentPerform(iterations: 8) { _ in
+            for (i, name) in names.enumerated() {
+                XCTAssertEqual(Peak.latinized(name), reference[i])
+            }
+        }
     }
 }
 

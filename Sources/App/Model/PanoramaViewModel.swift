@@ -141,6 +141,9 @@ final class PanoramaViewModel: NSObject, ObservableObject {
 
     /// The renderer finished a celestial pass for the current day/viewpoint.
     func sunTimesResolved(_ times: SunTimes?) {
+        // Every scrub tick and live-clock tick ends here with the same day's
+        // times; publishing an equal value re-rendered the whole screen.
+        guard times != sunTimes else { return }
         sunTimes = times
     }
 
@@ -412,6 +415,8 @@ final class PanoramaViewModel: NSObject, ObservableObject {
     /// never rendered.
     private var lastGoodViewpoint: (viewpoint: Viewpoint, manual: Bool)?
     private var failedMoveRevertTask: Task<Void, Never>?
+    /// The pending "no fix arrived" give-up for the Use GPS button.
+    private var gpsFixTimeoutTask: Task<Void, Never>?
     /// The viewpoint whose scene the renderer has actually delivered (raw
     /// `.ready`, ahead of the display finish sweep). Gates the lastGood
     /// capture in `teleport`: a move's bake phase reports `.rendering` with
@@ -445,7 +450,16 @@ final class PanoramaViewModel: NSObject, ObservableObject {
         moveCancelToken += 1
         lastGoodViewpoint = nil
         isManualViewpoint = prior.manual
+        resumeGPSFollowIfNeeded(manual: prior.manual)
         teleport(to: prior.viewpoint)
+    }
+
+    /// The manual move being undone stopped location updates (see `teleport`).
+    /// Returning to a GPS-followed scene has to start them again — otherwise
+    /// the app sat in "following GPS" with GPS off, and with no button to
+    /// bring it back (none of the Use GPS conditions held).
+    private func resumeGPSFollowIfNeeded(manual: Bool) {
+        if !manual, !suppressLocationPrompt { location.startUpdatingLocation() }
     }
 
     /// Jump the eye anywhere. A user-initiated jump (map / peak visit / debug) also
@@ -556,8 +570,12 @@ final class PanoramaViewModel: NSObject, ObservableObject {
             if viewpoint == nil { status = .locating }
             awaitingGPSFix = true
             // Give up visibly if no fix lands (denied, airplane mode, indoors).
-            Task { [weak self] in
+            // One timer at a time: an earlier press's timer used to end a
+            // later press's "Locating…" early.
+            gpsFixTimeoutTask?.cancel()
+            gpsFixTimeoutTask = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(20))
+                guard !Task.isCancelled else { return }
                 self?.awaitingGPSFix = false
             }
         }
@@ -612,6 +630,7 @@ final class PanoramaViewModel: NSObject, ObservableObject {
                 // fall through to the persistent failure card, not a loop.
                 self.lastGoodViewpoint = nil
                 self.isManualViewpoint = prior.manual
+                self.resumeGPSFollowIfNeeded(manual: prior.manual)
                 self.teleport(to: prior.viewpoint)
             }
         default:
@@ -756,11 +775,13 @@ final class PanoramaViewModel: NSObject, ObservableObject {
     }
 
     func eyeElevationResolved(_ meters: Double?) {
-        let changed = meters != eyeElevationMeters
+        // Re-reported unchanged after every bake of the same scene: publish
+        // (and re-render) only a new value.
+        guard meters != eyeElevationMeters else { return }
         eyeElevationMeters = meters
         // The selected peak's elevation ANGLE depends on the eye height, which
         // only resolves after the new render lands — refresh the annotation.
-        if changed { reannotateSelection() }
+        reannotateSelection()
     }
 
     // MARK: - Peaks (Phase 2 wiring; no on-screen labels yet)
@@ -979,8 +1000,13 @@ final class PanoramaViewModel: NSObject, ObservableObject {
                       abs(vp.longitude - longitude) < 0.01 else { return }
                 // Same spot: renderer dedupes by coordinate, so this renames
                 // the card without a re-bake.
-                self.viewpoint = Viewpoint(name: friendly,
-                                           latitude: vp.latitude, longitude: vp.longitude)
+                let named = Viewpoint(name: friendly,
+                                      latitude: vp.latitude, longitude: vp.longitude)
+                self.viewpoint = named
+                // Persist the name too: only `teleport` saved, and it had the
+                // provisional coordinate name — so a relaunch showed raw
+                // coordinates until the next recenter.
+                Self.saveViewpoint(named, manual: false)
             }
         }
     }
@@ -993,15 +1019,24 @@ final class PanoramaViewModel: NSObject, ObservableObject {
         if moved < recenterDistanceMeters {
             if pendingRecenter != nil { pendingRecenter = nil }   // drifted back (GPS jitter)
         } else {
-            pendingRecenter = next                                // offer recenter; keep latest fix
+            // Offer recenter and keep the latest fix. The UI only asks
+            // WHETHER there is an offer, so only that transition publishes —
+            // not every one-per-second fix while walking.
+            latestRecenterFix = next
+            if pendingRecenter == nil { pendingRecenter = next }
         }
     }
+
+    /// The newest fix behind a standing recenter offer (see `queueGPS`).
+    private var latestRecenterFix: Viewpoint?
 
     /// Re-bake at the latest GPS position (the user tapped "Recenter"). Stays in
     /// GPS-follow mode, so it will prompt again after the next big move.
     func recenter() {
-        guard let next = pendingRecenter else { return }
+        guard let offered = pendingRecenter else { return }
+        let next = latestRecenterFix ?? offered
         pendingRecenter = nil
+        latestRecenterFix = nil
         teleport(to: next)
         resolveGPSName(latitude: next.latitude, longitude: next.longitude)
     }

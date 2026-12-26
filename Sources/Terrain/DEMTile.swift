@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 import Metal
 import simd
@@ -204,35 +205,78 @@ struct DEMTile {
         }
     }
 
+    /// A repair pass over a freshly read grid (see `loadCached(binPath:heal:)`).
+    typealias GridHealer = (_ elevations: inout [Float], _ ncols: Int, _ nrows: Int,
+                            _ cellsize: Double) -> Void
+
     /// Public entry to load a prebuilt `.dembin` (e.g. bundled in the app).
-    static func loadCached(binPath: String) throws -> DEMTile {
-        return try loadBinary(path: binPath)
+    /// `heal`, when given, runs on the grid while this loader is still its
+    /// only owner — so a repair pass edits it in place instead of forcing a
+    /// second full copy of the grid (the 2× launch spike again).
+    static func loadCached(binPath: String, heal: GridHealer? = nil) throws -> DEMTile {
+        return try loadBinary(path: binPath, heal: heal)
     }
 
-    private static func loadBinary(path: String) throws -> DEMTile {
+    /// Just a `.dembin`'s 40-byte header: a tile with NO elevations, good only
+    /// for extent questions (`contains`). Lets a caller ask "does this file
+    /// cover the point?" without reading its ~100 MB of posts.
+    static func loadCachedExtent(binPath: String) throws -> DEMTile {
+        let d = try Data(contentsOf: URL(fileURLWithPath: binPath), options: .alwaysMapped)
+        let h = try header(of: d)
+        return DEMTile(ncols: h.ncols, nrows: h.nrows, xllcorner: h.xll, yllcorner: h.yll,
+                       cellsize: h.cell, nodata: h.nodata, elevations: [], maxElevation: 0)
+    }
+
+    /// The grid's largest value. Equal to `values.max() ?? 0` on any NaN-free
+    /// grid (every grid past the sanitize pass), ~15× faster on the 30-odd
+    /// million posts of a launch snapshot.
+    static func maxElevation(of values: [Float]) -> Float {
+        guard !values.isEmpty else { return 0 }
+        var result: Float = 0
+        vDSP_maxv(values, 1, &result, vDSP_Length(values.count))
+        return result
+    }
+
+    private struct BinHeader {
+        let ncols: Int, nrows: Int
+        let xll: Double, yll: Double, cell: Double
+        let nodata: Float
+        var byteCount: Int { 40 + ncols * nrows * 4 }
+    }
+
+    private static func header(of d: Data) throws -> BinHeader {
+        // 40, not 36: the nodata Float sits at offset 36.
+        guard d.count >= 40 else { throw DEMError.parse("bin too small") }
+        func read<T>(_ off: Int, _ t: T.Type) -> T { d.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: off, as: T.self) } }
+        guard read(0, UInt32.self) == magic else { throw DEMError.parse("bad magic") }
+        let h = BinHeader(ncols: Int(read(4, Int32.self)), nrows: Int(read(8, Int32.self)),
+                          xll: read(12, Double.self), yll: read(20, Double.self),
+                          cell: read(28, Double.self), nodata: read(36, Float.self))
+        // Bounded before `byteCount` multiplies them: a corrupt header must
+        // fail the parse, not overflow.
+        guard (0...1_000_000).contains(h.ncols), (0...1_000_000).contains(h.nrows) else {
+            throw DEMError.parse("bad dimensions")
+        }
+        guard d.count == h.byteCount else { throw DEMError.parse("bin size \(d.count) != \(h.byteCount)") }
+        return h
+    }
+
+    private static func loadBinary(path: String, heal: GridHealer? = nil) throws -> DEMTile {
         // Mapped, not read: the copy into `elev` below then streams from the
         // mapping instead of first materializing a second ~64 MB Data buffer
         // (which made the launch fast path spike to ~2× the grid size).
         let d = try Data(contentsOf: URL(fileURLWithPath: path), options: .alwaysMapped)
-        guard d.count >= 36 else { throw DEMError.parse("bin too small") }
-        func read<T>(_ off: Int, _ t: T.Type) -> T { d.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: off, as: T.self) } }
-        guard read(0, UInt32.self) == magic else { throw DEMError.parse("bad magic") }
-        let ncols = Int(read(4, Int32.self))
-        let nrows = Int(read(8, Int32.self))
-        let xll = read(12, Double.self)
-        let yll = read(20, Double.self)
-        let cell = read(28, Double.self)
-        let nodata = read(36, Float.self)
-        let count = ncols * nrows
-        let expected = 40 + count * 4
-        guard d.count == expected else { throw DEMError.parse("bin size \(d.count) != \(expected)") }
-        var elev = [Float](repeating: 0, count: count)
-        _ = elev.withUnsafeMutableBytes { dst in
-            d.copyBytes(to: dst, from: 40..<expected)
+        let h = try header(of: d)
+        let count = h.ncols * h.nrows
+        // Filled straight from the mapping — no zero-fill pass first.
+        var elev = [Float](unsafeUninitializedCapacity: count) { buffer, initialized in
+            d.copyBytes(to: UnsafeMutableRawBufferPointer(buffer), from: 40..<h.byteCount)
+            initialized = count
         }
-        return DEMTile(ncols: ncols, nrows: nrows, xllcorner: xll, yllcorner: yll,
-                       cellsize: cell, nodata: nodata, elevations: elev,
-                       maxElevation: elev.max() ?? 0)
+        heal?(&elev, h.ncols, h.nrows, h.cell)
+        return DEMTile(ncols: h.ncols, nrows: h.nrows, xllcorner: h.xll, yllcorner: h.yll,
+                       cellsize: h.cell, nodata: h.nodata, elevations: elev,
+                       maxElevation: maxElevation(of: elev))
     }
 
     // MARK: - Metal texture + ENU framing

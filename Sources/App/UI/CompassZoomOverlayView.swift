@@ -41,6 +41,11 @@ final class CompassZoomOverlayView: UIView {
         }
     }
 
+    /// What the two readouts currently show (see updateCompass / updateZoomIndicator).
+    private var lastHeadingString: String?
+    private var lastFormattedZoom = Double.nan
+    private var lastZoomString: String?
+
     func update(headingDeg: Double, zoom: Double) {
         // draw() calls this every frame; reassigning CATextLayer strings and
         // per-cardinal colors forces layer re-renders even when nothing moved.
@@ -143,7 +148,13 @@ final class CompassZoomOverlayView: UIView {
     private func updateCompass() {
         let top = max(safeAreaInsets.top + 12, 16)
         compassLayer.position = CGPoint(x: bounds.midX, y: top + 20)
-        compassHeadingText.string = "\(UnitText.compassDirection(bearingDeg: yawDeg)) \(Int(yawDeg.rounded()) % 360)°"
+        // The readout changes once per whole degree; the ticks below move
+        // every frame. Re-setting an unchanged string re-renders the layer.
+        let heading = "\(UnitText.compassDirection(bearingDeg: yawDeg)) \(Int(yawDeg.rounded()) % 360)°"
+        if heading != lastHeadingString {
+            lastHeadingString = heading
+            compassHeadingText.string = heading
+        }
 
         func delta(for azimuth: Double) -> Double {
             var d = (azimuth - yawDeg).truncatingRemainder(dividingBy: 360)
@@ -212,7 +223,16 @@ final class CompassZoomOverlayView: UIView {
     private func updateZoomIndicator() {
         let top = max(safeAreaInsets.top + 12, 16)
         zoomIndicatorLayer.position = CGPoint(x: bounds.midX, y: top + 58)
-        zoomIndicatorText.string = String(format: "%.1f×", zoomFactor)
+        // Formatted only when the zoom itself moved (a pan changes the
+        // heading alone), and assigned only when the text reads differently.
+        if zoomFactor != lastFormattedZoom {
+            lastFormattedZoom = zoomFactor
+            let text = String(format: "%.1f×", zoomFactor)
+            if text != lastZoomString {
+                lastZoomString = text
+                zoomIndicatorText.string = text
+            }
+        }
         zoomIndicatorLayer.isHidden = bounds.isEmpty || !showsZoom
     }
 }

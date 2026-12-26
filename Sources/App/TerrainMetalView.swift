@@ -1580,7 +1580,10 @@ struct TerrainMetalView: UIViewRepresentable {
                 let failure = "No elevation data for this area — check your connection and try again."
                 // Instant-open fast path: reuse the last region's prebuilt tiles if they
                 // cover this point — a flat disk read (<1 s) vs a ~10 s network + stitch.
-                if let saved = DEMFetcher.loadLastRegion(),
+                // (Asked of the snapshot's headers first: a move to another
+                // region no longer reads ~100 MB just to learn it doesn't reach.)
+                if DEMFetcher.lastRegionCovers(lat: lat, lon: lon, marginMeters: 18_000),
+                   let saved = DEMFetcher.loadLastRegion(),
                    saved.near.contains(lat: lat, lon: lon, marginMeters: 18_000),
                    (saved.far?.contains(lat: lat, lon: lon, marginMeters: 18_000) ?? true) {
                     nearTile = saved.near
@@ -2335,12 +2338,26 @@ struct TerrainMetalView: UIViewRepresentable {
             // march when only the ring changed: the ring lands seconds into a
             // load and used to re-run the ENTIRE march for an identical
             // terrain profile, doubling the reveal's longest stage.
+            // Keyed on the TILES as well: a repaired scene swaps its DEM in
+            // under an eye that may not move at all, and the skyline marched
+            // over the void-filled tile must not be served for the real one.
             let camElevSnapshot = camElev
+            let demGen = demGeneration
             let cachedMarch: [Float]? = {
                 guard let c = marchedHorizonCache, c.lat == lat, c.lon == lon,
-                      c.camElev == camElevSnapshot else { return nil }
+                      c.camElev == camElevSnapshot, c.demGen == demGen else { return nil }
                 return c.marched
             }()
+            if cachedMarch == nil {
+                // This exact march is already running (the ring landed while
+                // it was in flight and asked again): let it finish — its
+                // completion re-runs this against the ring that arrived,
+                // from the cache. Starting over here marched the same terrain
+                // twice, at the busiest moment of a load.
+                if let f = horizonMarchInFlight, f.lat == lat, f.lon == lon,
+                   f.camElev == camElevSnapshot, f.demGen == demGen { return }
+                horizonMarchInFlight = (lat, lon, camElevSnapshot, demGen)
+            }
             // .userInitiated, not .utility: the first reveal WAITS on the sky
             // (the celestial `.ready` barrier) — on efficiency cores this march
             // stretched the loading screen by seconds.
@@ -2356,7 +2373,24 @@ struct TerrainMetalView: UIViewRepresentable {
                                                  camElevMeters: camElevM)
                 DispatchQueue.main.async {
                     guard let self else { return }
-                    self.marchedHorizonCache = (lat, lon, camElevSnapshot, marched)
+                    if cachedMarch == nil {
+                        self.marchedHorizonCache = (lat, lon, camElevSnapshot, demGen, marched)
+                        if let f = self.horizonMarchInFlight, f.lat == lat, f.lon == lon,
+                           f.camElev == camElevSnapshot, f.demGen == demGen {
+                            self.horizonMarchInFlight = nil
+                        }
+                    }
+                    // Finished against a ring — or for a scene — that has since
+                    // been replaced: installing it would put a stale skyline
+                    // under the sky bodies (and a late result for the PREVIOUS
+                    // viewpoint could land on top of the current one). Run
+                    // again for what is current instead; for the ring case
+                    // that is a cache hit, so only the cheap finish repeats.
+                    guard self.farProfileGen == ringGen, self.refLat == lat, self.refLon == lon,
+                          self.demGeneration == demGen else {
+                        self.rebuildSky()
+                        return
+                    }
                     self.cachedHorizon = horizon
                     self.cachedHorizonRingGen = ringGen
                     self.rebuildCelestial()
@@ -2364,10 +2398,13 @@ struct TerrainMetalView: UIViewRepresentable {
             }
         }
 
-        /// Last marched (pre-clamp) skyline, keyed by the viewpoint it was
-        /// marched for — see rebuildSky.
+        /// Last marched (pre-clamp) skyline, keyed by the scene it was marched
+        /// for — see rebuildSky.
         private var marchedHorizonCache:
-            (lat: Double, lon: Double, camElev: Float, marched: [Float])?
+            (lat: Double, lon: Double, camElev: Float, demGen: Int, marched: [Float])?
+        /// The march now running, by the same key (main thread only).
+        private var horizonMarchInFlight:
+            (lat: Double, lon: Double, camElev: Float, demGen: Int)?
 
         /// Serial home for celestial rebuilds: keeps overlapping scrub ticks from
         /// racing each other, and confines the cached formatter + day-path cache
@@ -2606,10 +2643,15 @@ struct TerrainMetalView: UIViewRepresentable {
                     guard let self else { return }
                     let apply = { [weak self] in
                         guard let self, let so = self.container?.skyArc else { return }
+                        #if DEBUG
+                        // Debug builds only: this runs on main for every scrub
+                        // tick and clock tick, and filters both sample arrays
+                        // just to describe them.
                         NSLog("Celestial apply: sun %d/%d moon %d/%d visible samples, date %@",
                               sun.samples.filter(\.visible).count, sun.samples.count,
                               moon.samples.filter(\.visible).count, moon.samples.count,
                               "\(date)")
+                        #endif
                         so.sunSamples = sun.samples
                         so.moonSamples = moon.samples
                         so.sunDisc = sunDisc
@@ -3644,11 +3686,14 @@ struct TerrainMetalView: UIViewRepresentable {
                     // split arms of one reservoir) or a bogus perch (>15 m
                     // apart: a bench impostor). The 3–15 m middle band stays:
                     // genuine same-named twin tarns at stepped surfaces.
+                    // Lowercased once each — it used to be redone inside the
+                    // pair loop, an allocation per PAIR of anchored lakes.
+                    let lakeNames = lakes.map { $0.name.lowercased() }
                     for li in peaks.count..<lakeEnd where res[li] != nil {
-                        let name = lakes[li - peaks.count].name.lowercased()
+                        let name = lakeNames[li - peaks.count]
                         for lj in peaks.count..<lakeEnd where lj != li
                             && res[lj] != nil
-                            && lakes[lj - peaks.count].name.lowercased() == name {
+                            && lakeNames[lj - peaks.count] == name {
                             // Rank: (ring, elev, id) — the winner survives.
                             let a = (wm[li].ring, wm[li].elev, lakes[li - peaks.count].id)
                             let b = (wm[lj].ring, wm[lj].elev, lakes[lj - peaks.count].id)
@@ -4366,7 +4411,10 @@ struct TerrainMetalView: UIViewRepresentable {
                 onSelectPeak(peak)
                 return
             }
-            if let name = container?.skyArc.skyObjectName(at: pt) {
+            // (Not while the sky overlay is hidden — Points mode: a tap near
+            // the invisible sun or moon used to be swallowed here, clearing
+            // the selected peak for no visible reason.)
+            if let sky = container?.skyArc, !sky.isHidden, let name = sky.skyObjectName(at: pt) {
                 container?.skyArc.selectedSkyName = name
                 onSelectPeak(nil)
                 view?.setNeedsDisplay()

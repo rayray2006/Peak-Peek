@@ -13,7 +13,9 @@ struct RegionManagerView: View {
     /// The eye stands away from the GPS position (teleport) — mark it
     /// separately from the system location puck.
     var isManualViewpoint = false
-    @Environment(\.dismiss) private var dismiss
+    /// Observed only so the list's distances re-render when the menu's
+    /// units toggle flips with this panel open (UnitText reads the value).
+    @AppStorage(UnitText.overrideKey) private var unitsOverride = ""
 
     /// Fraction of the (square) map side covered by the selection frame.
     private static let selectionFraction: CGFloat = 0.72
@@ -90,6 +92,10 @@ struct RegionManagerView: View {
     private var mapSelector: some View {
         GeometryReader { geo in
             let side = min(geo.size.width, geo.size.height) * Self.selectionFraction
+            // One union per render: this body re-runs on every continuous
+            // map-camera frame, and the grid used to recompute the union too.
+            let areas = savedAreas
+            let gridLines = Self.gridLines(in: areas)
             ZStack {
                 Map(position: $position,
                     interactionModes: store.isDownloading ? [] : [.pan, .zoom]) {
@@ -97,7 +103,7 @@ struct RegionManagerView: View {
                     // selected (not the underlying 1° tile grid), unioned
                     // across regions into non-overlapping green rectangles —
                     // overlapping downloads read as one seamless shape.
-                    ForEach(savedAreas, id: \.self) { box in
+                    ForEach(areas, id: \.self) { box in
                         MapPolygon(coordinates: [
                             CLLocationCoordinate2D(latitude: box.south, longitude: box.west),
                             CLLocationCoordinate2D(latitude: box.north, longitude: box.west),
@@ -110,7 +116,7 @@ struct RegionManagerView: View {
                     // in tiles", and gives the flat green some structure.
                     // Lines are clipped to the union rects, so the grid never
                     // suggests coverage beyond the actual saved area.
-                    ForEach(Array(savedGridLines.enumerated()), id: \.offset) { _, line in
+                    ForEach(Array(gridLines.enumerated()), id: \.offset) { _, line in
                         MapPolyline(coordinates: line)
                             .stroke(TopoStyle.visibleColor.opacity(0.5), lineWidth: 1)
                     }
@@ -249,16 +255,19 @@ struct RegionManagerView: View {
                             .foregroundStyle(TopoStyle.inkColor)
                             .lineLimit(1)
                         Spacer()
-                        Text("\(Int(region.radiusKm)) km · \(store.sizeText(region))")
+                        Text("\(UnitText.distance(meters: region.radiusKm * 1000)) · \(store.sizeText(region))")
                             .font(PPFont.mono(11))
                             .foregroundStyle(TopoStyle.inkColor.opacity(0.5))
+                            .lineLimit(1)
+                            .fixedSize()
                         Button { store.delete(region) } label: {
                             Image(systemName: "trash")
                                 .font(.system(size: 13))
                                 .foregroundStyle(TopoStyle.occludedColor.opacity(0.85))
-                                .contentShape(Rectangle().inset(by: -8))
+                                .contentShape(Rectangle().inset(by: -12))
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Delete \(region.name)")
                     }
                     .frame(height: 40)
                     if region.id != store.regions.last?.id {
@@ -273,7 +282,7 @@ struct RegionManagerView: View {
     private var footer: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Text(store.regions.isEmpty ? "No regions downloaded" : "\(store.regions.count) region(s)")
+                Text(store.regions.isEmpty ? "No regions downloaded" : (store.regions.count == 1 ? "1 region" : "\(store.regions.count) regions"))
                 Spacer()
                 Text("Storage: \(store.totalSizeText)")
             }
@@ -296,9 +305,9 @@ struct RegionManagerView: View {
 
     /// Integer-degree (tile-boundary) grid segments clipped to the coverage
     /// rects. The rects are non-overlapping, so no line draws twice.
-    private var savedGridLines: [[CLLocationCoordinate2D]] {
+    private static func gridLines(in areas: [RegionBox]) -> [[CLLocationCoordinate2D]] {
         var lines: [[CLLocationCoordinate2D]] = []
-        for box in savedAreas {
+        for box in areas {
             var lon = (box.west).rounded(.up)
             while lon < box.east {
                 if lon > box.west {
